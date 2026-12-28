@@ -22,10 +22,11 @@
   "options": {
     "step": {
       "init": {
-        "title": "Command feedback",
-        "description": "Choose whether this air conditioner beeps when Home Assistant sends a command. Other air conditioners keep their own setting.",
+        "title": "Commands and diagnostics",
+        "description": "Configure this air conditioner independently. Protocol diagnostics is off by default and adds device-identifying raw EPC values to diagnostics downloads only; changing either option sends no BLE command.",
         "data": {
-          "beep_on_command": "Beep when sending a command"
+          "beep_on_command": "Beep when sending a command",
+          "protocol_diagnostics": "Enable protocol diagnostics"
         }
       }
     }

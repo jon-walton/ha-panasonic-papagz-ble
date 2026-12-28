@@ -38,6 +38,7 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
         client: PapagzClient | None = None,
         command_coalesce_delay: float = 0.25,
         beep_on_command: bool | Callable[[], bool] = DEFAULT_BEEP_ON_COMMAND,
+        protocol_diagnostics_enabled: bool | Callable[[], bool] = False,
         expected_identity: Identity | None = None,
         config_entry: Any | None = None,
         discovery_factory: Callable[[], Any] | None = None,
@@ -60,6 +61,9 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
         self._rescan_task: asyncio.Task[None] | None = None
         self._command_coalesce_delay = command_coalesce_delay
         self._beep_on_command = beep_on_command
+        self._protocol_diagnostics_enabled = protocol_diagnostics_enabled
+        self._seen_protocol_values: set[tuple[int, bytes]] = set()
+        self._last_command_confirmation: dict[str, Any] | None = None
         self.identity = expected_identity
         self._expected_identity = expected_identity
         self._pending_intent = CommandIntent()
@@ -77,6 +81,68 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
         """Stay available through two transient failures, then recover on a read."""
 
         return self.data is not None and self._consecutive_transaction_failures < 3
+
+    @property
+    def latest_confirmed_snapshot(self) -> AirConditionerSnapshot | None:
+        """Return the latest successful identity/capability/state snapshot."""
+
+        return self._latest_confirmed_snapshot
+
+    @property
+    def last_command_confirmation(self) -> dict[str, Any] | None:
+        """Return a detached copy of the latest command-confirmation result."""
+
+        if self._last_command_confirmation is None:
+            return None
+        result = dict(self._last_command_confirmation)
+        expected = result.get("expected")
+        if isinstance(expected, dict):
+            result["expected"] = dict(expected)
+        return result
+
+    def _is_protocol_diagnostics_enabled(self) -> bool:
+        value = self._protocol_diagnostics_enabled
+        return bool(value() if callable(value) else value)
+
+    @staticmethod
+    def _intent_details(intent: CommandIntent) -> dict[str, Any]:
+        details: dict[str, Any] = {}
+        if intent.power is not None:
+            details["power"] = intent.power
+        if intent.mode is not None:
+            details["mode"] = str(intent.mode)
+        if intent.target_temperature is not None:
+            details["target_temperature"] = intent.target_temperature
+        return details
+
+    def _record_command_confirmation(
+        self,
+        status: str,
+        intent: CommandIntent,
+        *,
+        write_attempted: bool,
+    ) -> None:
+        self._last_command_confirmation = {
+            "status": status,
+            "write_attempted": write_attempted,
+            "expected": self._intent_details(intent),
+        }
+
+    def _log_novel_protocol_values(self, snapshot: AirConditionerSnapshot) -> None:
+        if not self._is_protocol_diagnostics_enabled():
+            return
+        entry_id = getattr(self._config_entry, "entry_id", None) or "unconfigured"
+        for epc, value in snapshot.state.properties.items():
+            observation = (epc, value)
+            if observation in self._seen_protocol_values:
+                continue
+            self._seen_protocol_values.add(observation)
+            _LOGGER.debug(
+                "PAPAGZ protocol diagnostics for entry %s observed novel EPC 0x%04X=%s",
+                entry_id,
+                epc,
+                value.hex().upper(),
+            )
 
     def _record_transaction_failure(self) -> None:
         self._consecutive_transaction_failures += 1
@@ -104,11 +170,17 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
         self._consecutive_transaction_failures = 0
         self._latest_confirmed_snapshot = snapshot
         self.identity = snapshot.identity
+        self._log_novel_protocol_values(snapshot)
         self._set_poll_interval_from_state(snapshot.state)
         if (
             self._pending_confirmation is not None
             and self._pending_confirmation.matches(snapshot.state)
         ):
+            self._record_command_confirmation(
+                "confirmed_by_later_poll",
+                self._pending_confirmation,
+                write_attempted=True,
+            )
             _LOGGER.info(
                 "PAPAGZ %s reconciled an unconfirmed command from a later matching poll",
                 self.address,
@@ -185,6 +257,9 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
                             ),
                         )
                     except ProtocolError as exc:
+                        self._record_command_confirmation(
+                            "rejected", patch, write_attempted=False
+                        )
                         raise CommandValidationError(str(exc)) from exc
                     expected_temperature = (
                         int(patch.target_temperature)
@@ -202,7 +277,15 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
                         )
                     except Exception as exc:
                         self._record_transaction_failure()
-                        if isinstance(exc, PapagzClientError) and exc.write_attempted:
+                        write_attempted = bool(
+                            isinstance(exc, PapagzClientError) and exc.write_attempted
+                        )
+                        self._record_command_confirmation(
+                            "unconfirmed" if write_attempted else "failed",
+                            patch,
+                            write_attempted=write_attempted,
+                        )
+                        if write_attempted:
                             self._pending_confirmation = CommandIntent(
                                 power=patch.power,
                                 mode=patch.mode,
@@ -211,6 +294,9 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
                         raise
                     snapshot = replace(confirmed_snapshot, state=state)
                     self._pending_confirmation = None
+                    self._record_command_confirmation(
+                        "confirmed", patch, write_attempted=True
+                    )
                     self._record_transaction_success(snapshot)
                     self.async_set_updated_data(snapshot)
             except Exception as exc:

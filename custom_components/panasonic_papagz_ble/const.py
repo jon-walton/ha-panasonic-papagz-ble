@@ -1,7 +1,7 @@
 """Constants for the Panasonic PAPAGZ BLE integration."""
 
 DOMAIN = "panasonic_papagz_ble"
-CONFIG_ENTRY_VERSION = 2
+CONFIG_ENTRY_VERSION = 3
 
 CONF_ADDRESS = "address"
 CONF_DEV_ID = "dev_id"
@@ -10,6 +10,8 @@ CONF_CATEGORY = "category"
 CONF_MODEL = "model"
 CONF_BEEP_ON_COMMAND = "beep_on_command"
 DEFAULT_BEEP_ON_COMMAND = True
+CONF_PROTOCOL_DIAGNOSTICS = "protocol_diagnostics"
+DEFAULT_PROTOCOL_DIAGNOSTICS = False
 
 SERVICE_UUID = "0000ff01-0000-1000-8000-00805f9b34fb"
 INDICATE_CHARACTERISTIC_UUID = "0000b007-0000-1000-8000-00805f9b34fb"
