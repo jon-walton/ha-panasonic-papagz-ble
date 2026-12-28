@@ -38,6 +38,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     except Exception as exc:
         raise ConfigEntryNotReady(str(exc)) from exc
 
+    if coordinator.data.capabilities.temperature_step != 1.0:
+        raise ConfigEntryNotReady(
+            "this air conditioner uses an unsupported fractional temperature step"
+        )
     if entry.unique_id and coordinator.data.identity.dev_id != entry.unique_id:
         raise ConfigEntryNotReady(
             "the BLE address resolved to a different PAPAGZ DevID; leaving the entry unavailable"

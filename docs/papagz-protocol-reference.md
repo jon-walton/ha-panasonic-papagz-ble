@@ -112,10 +112,13 @@ A0 | TLV payload length | property count | TLV...
 | --- | --- |
 | Power on, buzzer | `a0080280000130d0000141` |
 | Power off, buzzer | `a0080280000131d0000141` |
-| Heat 21 °C, power on, buzzer | `a0100480000130b0000143b3000115d0000141` |
-| Heat 21 °C, power on, no buzzer | `a00c0380000130b0000143b3000115` |
-| Cool, power on, no buzzer | `a0080280000130b0000142` |
+| Heat 21 °C, power on, buzzer | `a01405b300011580000130b0000143c4010100d0000141` |
+| Heat 21 °C, power on, no buzzer | `a01004b300011580000130b0000143c4010100` |
+| Cool mode-only from confirmed 19 °C, power on, no buzzer | `a01004b300011380000130b0000142c4010100` |
+| Temperature-only 21 °C, power on, buzzer | `a00c03b300011580000130d0000141` |
 
-Mode and temperature encode as a compound frame. A mode-only or temperature intent includes power-on. Temperature commands in the initial protocol layer accept whole degrees 16 through 30.
+Mode and temperature encode as a compound frame. A mode-only command for a temperature-capable mode includes the confirmed `WARN_SET`, `RUN_STATUS = ON`, the requested `RUN_MODE`, and `ALONE_NANOE = 00`. Fan-only omits `WARN_SET` but still includes `RUN_STATUS`, `RUN_MODE`, and `ALONE_NANOE`. The optional buzzer suffix is appended last. Temperature commands in the initial protocol layer accept whole degrees 16 through 30; discovery rejects units that declare a fractional step because fractional writes are not enabled in the first release.
 
-**Hardware verification**: The effectiveness of omitting the `D000 01 41` buzzer suffix, and any discrepancy between raw `B300` readback and the physical display after a live command, remain outside routine automated coverage. The standalone probe is read-only by default. Its temperature write path requires `--allow-live-write`, an exact `DevID`, and the original setpoint; rechecks those values on a fresh connection; performs one write only; and stops for a physical-display check. See `docs/local-development.md` before any live use.
+`ERRORCODE` (`8400`) stores the error category and digits as ASCII bytes: for example, prefix `48` with digits `31 31` decodes to `H11`, while `46 39 39` decodes to `F99` (not the doubled hexadecimal text `H3131` or `F3939`).
+
+**Hardware verification**: The effectiveness of omitting the `D000 01 41` buzzer suffix, and any discrepancy between raw `B300` readback and the physical display after a live command, remain outside routine automated coverage. The standalone probe is read-only by default. Its write path requires `--allow-live-write`, an exact `DevID`, the original setpoint, and the original power state; rechecks those values on a fresh connection; performs one write only; and stops for a physical-display check. If the original air conditioner was off, its recorded restoration plan has two separately invoked commands: restore the setpoint, then restore power off. See `docs/local-development.md` before any live use.

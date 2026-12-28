@@ -12,7 +12,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN
 from .coordinator import CommandValidationError, PAPAGZCoordinator
-from .protocol import HvacMode
+from .protocol import CommandIntent, HvacMode
 
 _HA_HVAC_MODES = {
     HvacMode.AUTO: HVACMode.AUTO,
@@ -61,7 +61,7 @@ class PAPAGZClimate(CoordinatorEntity[PAPAGZCoordinator], ClimateEntity):
             "identifiers": {(DOMAIN, identity.dev_id)},
             "manufacturer": "Panasonic",
             "model": identity.model,
-            "name": f"Panasonic {identity.model}",
+            "name": identity.display_name,
         }
         # The first public climate slice intentionally advertises only the
         # hardware-verified whole-degree CS-Y18KT10N behavior.
@@ -140,9 +140,11 @@ class PAPAGZClimate(CoordinatorEntity[PAPAGZCoordinator], ClimateEntity):
 
         try:
             await self.coordinator.async_write_command(
-                power=power,
-                mode=mode,
-                target_temperature=target_temperature,
+                CommandIntent(
+                    power=power,
+                    mode=mode,
+                    target_temperature=target_temperature,
+                )
             )
         except CommandValidationError as exc:
             raise ServiceValidationError(str(exc)) from exc
@@ -194,8 +196,6 @@ class PAPAGZClimate(CoordinatorEntity[PAPAGZCoordinator], ClimateEntity):
                 raise ServiceValidationError(
                     f"unsupported HVAC mode: {requested_mode!r}"
                 ) from exc
-        if (mode or self.coordinator.data.state.mode) == HvacMode.FAN_ONLY:
-            raise ServiceValidationError(
-                "target temperature is not available in fan-only mode"
-            )
+        # Fan-only validation happens after coalescing so a preceding pending
+        # COOL/HEAT/etc. mode can make this otherwise-valid compound intent safe.
         await self._async_write(mode=mode, target_temperature=temperature)

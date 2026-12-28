@@ -16,7 +16,8 @@
       "cannot_connect": "Unable to connect to the air conditioner and read its confirmed state.",
       "missing_identity": "The air conditioner did not provide a B1 DevID identity, so no entry was created.",
       "not_papagz": "The Bluetooth advertisement is not a supported PAPAGZ air conditioner.",
-      "not_connectable": "No connectable Bluetooth route is available for this advertisement."
+      "not_connectable": "No connectable Bluetooth route is available for this advertisement.",
+      "unsupported_temperature_step": "This air conditioner uses a fractional temperature step that the initial release cannot safely control."
     }
   }
 }
