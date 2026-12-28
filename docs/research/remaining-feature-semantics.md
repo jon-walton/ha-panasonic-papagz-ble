@@ -298,6 +298,8 @@ If the switch read raw `NANOE == 0x2000`, an air conditioner switched off from s
 - Sterilization remains unexposed until its lifecycle and cancellation semantics are hardware-verified.
 - Humidity and other unsupported measurements are not created speculatively.
 - Fan writes while off remain a hardware decision. If both outcomes are possible, a per-entry option will decide whether fan selection preserves off state or turns the air conditioner on.
+- Boost is valid only while the confirmed climate entity is actively in Cool or Heat. Powerful Fan/Dry/Off transitions are rejected rather than guessed from the last stored mode.
+- The per-entry developer diagnostics option defaults off and exposes only the latest decoded/raw snapshot plus novel EPC/value debug observations.
 - Every writable feature remains experimental until the designated Game Room unit completes a human-confirmed read/write/readback check.
 
 ## Bottom line
