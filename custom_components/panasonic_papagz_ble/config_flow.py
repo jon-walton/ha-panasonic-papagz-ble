@@ -27,7 +27,7 @@ class PAPAGZOptionsFlow(config_entries.OptionsFlow):
     """Edit one air conditioner's command-beep preference."""
 
     def __init__(self, config_entry: config_entries.ConfigEntry) -> None:
-        self.config_entry = config_entry
+        self._config_entry = config_entry
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> Any:
         """Persist beep preferences without opening a BLE connection."""
