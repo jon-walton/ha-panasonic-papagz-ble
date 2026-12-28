@@ -106,7 +106,6 @@ class PapagzClient:
         connect_timeout: float = 15.0,
         indication_timeout: float = 5.0,
         command_setup_attempts: int = 2,
-        transaction_lock: asyncio.Lock | None = None,
     ) -> None:
         self.address = address
         self._hass = hass
@@ -116,7 +115,7 @@ class PapagzClient:
         self._connect_timeout = connect_timeout
         self._indication_timeout = indication_timeout
         self._command_setup_attempts = max(1, command_setup_attempts)
-        self._lock = transaction_lock or _route_transaction_lock(hass, address)
+        self._lock = _route_transaction_lock(hass, address)
 
     def _resolve_ble_device(self) -> Any:
         if self._ble_device is not None:

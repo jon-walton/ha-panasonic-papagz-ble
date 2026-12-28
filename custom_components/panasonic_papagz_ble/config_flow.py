@@ -8,13 +8,9 @@ import voluptuous as vol
 from homeassistant import config_entries
 
 from .client import MissingIdentityError, PapagzClient, PapagzClientError
+from .config_entry import snapshot_entry_data
 from .const import (
-    CONF_ADDRESS,
     CONF_BEEP_ON_COMMAND,
-    CONF_CATEGORY,
-    CONF_DEV_ID,
-    CONF_MAC,
-    CONF_MODEL,
     CONFIG_ENTRY_VERSION,
     DEFAULT_BEEP_ON_COMMAND,
     DOMAIN,
@@ -98,13 +94,7 @@ class PAPAGZConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         identity = snapshot.identity
         await self.async_set_unique_id(identity.dev_id)
-        data = {
-            CONF_ADDRESS: discovery_info.address,
-            CONF_DEV_ID: identity.dev_id,
-            CONF_MAC: identity.mac,
-            CONF_CATEGORY: identity.category,
-            CONF_MODEL: identity.model,
-        }
+        data = snapshot_entry_data(discovery_info.address, snapshot)
         self._abort_if_unique_id_configured(updates=data, reload_on_update=True)
         return self.async_create_entry(
             title=identity.display_name,

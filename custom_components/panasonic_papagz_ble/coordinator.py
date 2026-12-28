@@ -11,15 +11,8 @@ from typing import Any, Callable
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .client import AirConditionerSnapshot, PapagzClient, PapagzClientError
-from .const import (
-    CONF_ADDRESS,
-    CONF_CATEGORY,
-    CONF_DEV_ID,
-    CONF_MAC,
-    CONF_MODEL,
-    DEFAULT_BEEP_ON_COMMAND,
-    DOMAIN,
-)
+from .config_entry import snapshot_entry_data
+from .const import DEFAULT_BEEP_ON_COMMAND, DOMAIN
 from .discovery import async_discover_papagz
 from .protocol import CommandIntent, HvacMode, Identity, ProtocolError, encode_command
 
@@ -297,15 +290,7 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
                         continue
 
                     data = dict(self._config_entry.data)
-                    data.update(
-                        {
-                            CONF_ADDRESS: address,
-                            CONF_DEV_ID: snapshot.identity.dev_id,
-                            CONF_MAC: snapshot.identity.mac,
-                            CONF_CATEGORY: snapshot.identity.category,
-                            CONF_MODEL: snapshot.identity.model,
-                        }
-                    )
+                    data.update(snapshot_entry_data(address, snapshot))
                     self._hass.config_entries.async_update_entry(
                         self._config_entry,
                         data=data,
