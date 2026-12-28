@@ -2939,6 +2939,60 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(coordinator.available)
         self.assertEqual(len(transport.writes), 3)
 
+    async def test_three_setup_or_write_failures_mark_coordinator_unavailable(self) -> None:
+        for failure_path in ("setup", "write"):
+            with self.subTest(failure_path=failure_path):
+                if failure_path == "setup":
+                    transport = ControlGatt(
+                        initial_state=A1_OFF, confirmations=(A1,)
+                    )
+                    connector_calls = 0
+
+                    async def connector(*_args, **_kwargs):
+                        nonlocal connector_calls
+                        connector_calls += 1
+                        if connector_calls == 1:
+                            return transport
+                        raise OSError("setup transport unavailable")
+
+                    client = PapagzClient(
+                        address="address-one",
+                        ble_device=object(),
+                        connector=connector,
+                        indication_timeout=0.01,
+                        command_setup_attempts=1,
+                    )
+                else:
+                    transport = ControlGatt(
+                        initial_state=A1_OFF,
+                        confirmations=(),
+                        write_error=OSError("write transport failed"),
+                    )
+                    client = PapagzClient(
+                        address="address-one",
+                        ble_device=object(),
+                        connector=lambda *_args, **_kwargs: _resolved(transport),
+                        indication_timeout=0.01,
+                    )
+
+                coordinator = PAPAGZCoordinator(
+                    None, "address-one", client=client
+                )
+                await coordinator.async_refresh()
+                entity = PAPAGZClimate(coordinator)
+
+                for failure_number in range(1, 4):
+                    with self.assertRaises(HomeAssistantError):
+                        await entity.async_turn_on()
+                    self.assertEqual(
+                        coordinator.available,
+                        failure_number < 3,
+                        "only the third transport failure may make entities unavailable",
+                    )
+
+                self.assertFalse(coordinator.available)
+                self.assertTrue(coordinator.data.state.power is False)
+
     async def test_connection_and_write_failures_are_immediate_service_errors(self) -> None:
         transport = ControlGatt(initial_state=A1_OFF, confirmations=(A1,))
         connector_calls = 0
