@@ -299,7 +299,10 @@ If the switch read raw `NANOE == 0x2000`, an air conditioner switched off from s
 - Humidity and other unsupported measurements are not created speculatively.
 - Fan writes while off remain a hardware decision. If both outcomes are possible, a per-entry option will decide whether fan selection preserves off state or turns the air conditioner on.
 - Boost is valid only while the confirmed climate entity is actively in Cool or Heat. Powerful Fan/Dry/Off transitions are rejected rather than guessed from the last stored mode.
-- The per-entry developer diagnostics option defaults off and exposes only the latest decoded/raw snapshot plus novel EPC/value debug observations.
+- The per-entry developer diagnostics option defaults off and exposes only the latest decoded/raw snapshot plus novel EPC/value debug observations. The protocol content has no tokens or cloud credentials, but DevID, MAC/BLE address, model, and raw state are identifying device data; omit transport/deployment values and redact identifiers in shared reports when appropriate.
+- If a feature is initially read-only and later becomes writable, preserve existing read entities and automation state. Add the control entity without renaming/removing the existing read entity rather than migrating it between domains. Ordinary unsupported capabilities create no entity unless developer diagnostics exposes their raw values.
+- Auxiliary Heat is commandable only in confirmed Heat mode, and the switch is unavailable outside Heat.
+- Active Internal Self-Clean rejects ordinary climate off/mode/temperature/fan control until its dedicated reversible behavior is proven.
 - Every writable feature remains experimental until the designated Game Room unit completes a human-confirmed read/write/readback check.
 
 ## Bottom line
