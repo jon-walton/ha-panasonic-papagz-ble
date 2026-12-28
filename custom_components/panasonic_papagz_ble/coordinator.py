@@ -12,7 +12,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 
 from .client import AirConditionerSnapshot, PapagzClient, PapagzClientError
 from .const import DEFAULT_BEEP_ON_COMMAND, DOMAIN
-from .protocol import CommandIntent, HvacMode, ProtocolError, encode_command
+from .protocol import CommandIntent, HvacMode, Identity, ProtocolError, encode_command
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -32,6 +32,7 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
         client: PapagzClient | None = None,
         command_coalesce_delay: float = 0.25,
         beep_on_command: bool | Callable[[], bool] = DEFAULT_BEEP_ON_COMMAND,
+        expected_identity: Identity | None = None,
     ) -> None:
         super().__init__(
             hass,
@@ -43,6 +44,8 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
         self.client = client or PapagzClient(address=address, hass=hass)
         self._command_coalesce_delay = command_coalesce_delay
         self._beep_on_command = beep_on_command
+        self.identity = expected_identity
+        self._expected_identity = expected_identity
         self._pending_intent = CommandIntent()
         self._pending_command_waiters: list[asyncio.Future[None]] = []
         self._command_patch_lock = asyncio.Lock()
@@ -51,12 +54,13 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
         self._consecutive_transaction_failures = 0
         self._pending_confirmation: CommandIntent | None = None
         self._latest_confirmed_snapshot: AirConditionerSnapshot | None = None
+        self.initial_refresh_task: asyncio.Task[None] | None = None
 
     @property
     def available(self) -> bool:
         """Stay available through two transient failures, then recover on a read."""
 
-        return self._consecutive_transaction_failures < 3
+        return self.data is not None and self._consecutive_transaction_failures < 3
 
     def _record_transaction_failure(self) -> None:
         self._consecutive_transaction_failures += 1
@@ -83,6 +87,7 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
         previous_failures = self._consecutive_transaction_failures
         self._consecutive_transaction_failures = 0
         self._latest_confirmed_snapshot = snapshot
+        self.identity = snapshot.identity
         self._set_poll_interval_from_state(snapshot.state)
         if (
             self._pending_confirmation is not None
@@ -132,8 +137,17 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
                 self._command_flush_task = None
 
             try:
+                if (
+                    (self._latest_confirmed_snapshot or self.data) is None
+                    and self.initial_refresh_task is not None
+                ):
+                    await self.initial_refresh_task
                 async with self._transaction_lock:
                     confirmed_snapshot = self._latest_confirmed_snapshot or self.data
+                    if confirmed_snapshot is None:
+                        raise CommandValidationError(
+                            "confirmed state is not available yet"
+                        )
                     if (
                         patch.target_temperature is not None
                         and (patch.mode or confirmed_snapshot.state.mode)
@@ -209,6 +223,18 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
         try:
             async with self._transaction_lock:
                 snapshot = await self.client.async_read_snapshot()
+                if snapshot.capabilities.temperature_step != 1.0:
+                    raise UpdateFailed(
+                        "this air conditioner uses an unsupported fractional temperature step"
+                    )
+                if (
+                    self._expected_identity is not None
+                    and snapshot.identity.dev_id != self._expected_identity.dev_id
+                ):
+                    raise UpdateFailed(
+                        "the BLE address resolved to a different PAPAGZ DevID; "
+                        "leaving the entry unavailable"
+                    )
                 self._record_transaction_success(snapshot)
         except (OSError, TimeoutError, ProtocolError, PapagzClientError) as exc:
             self._record_transaction_failure()
