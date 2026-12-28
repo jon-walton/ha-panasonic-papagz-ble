@@ -64,12 +64,21 @@ class CommandGattTransport(FakeGattTransport):
     """Fake GATT session with an initial state and post-write confirmation."""
 
     def __init__(
-        self, *, initial_state: bytes, confirmation: bytes | tuple[bytes, ...]
+        self,
+        *,
+        initial_state: bytes,
+        confirmation: bytes | tuple[bytes, ...],
+        confirmation_delay: float = 0.0,
     ) -> None:
         super().__init__(frames=(B1, initial_state))
-        self.confirmations = (
+        raw_confirmations = (
             (confirmation,) if isinstance(confirmation, bytes) else confirmation
         )
+        self.full_confirmations = raw_confirmations
+        self.confirmations = tuple(
+            to_16_prop_a1(frame) for frame in raw_confirmations
+        )
+        self.confirmation_delay = confirmation_delay
         self.writes: list[bytes] = []
         self.write_times: list[float] = []
 
@@ -79,9 +88,24 @@ class CommandGattTransport(FakeGattTransport):
     async def write_gatt_char(self, uuid: str, data: bytes, *, response=None) -> None:
         self.writes.append(bytes(data))
         self.write_times.append(asyncio.get_running_loop().time())
+        if self.full_confirmations and self.full_confirmations[-1][:1] == b"\xa1":
+            self.frames = (B1, self.full_confirmations[-1])
         assert self.callback is not None
+        if self.confirmation_delay > 0:
+            loop = asyncio.get_running_loop()
+            for confirmation in self.confirmations:
+                loop.call_later(
+                    self.confirmation_delay,
+                    self.callback,
+                    None,
+                    bytearray(confirmation),
+                )
+            return
         for confirmation in self.confirmations:
             self.callback(None, bytearray(confirmation))
+
+
+POST_WRITE_OMITTED_EPCS = (0x1201, 0x6B01, 0x6C01, 0x7F01, 0xC101)
 
 
 def without_epc(frame: bytes, epc: int) -> bytes:
@@ -95,6 +119,27 @@ def without_epc(frame: bytes, epc: int) -> bytes:
             return bytes((0xA1, len(payload), frame[2] - 1)) + payload
         offset = end
     raise AssertionError(f"EPC 0x{epc:04X} not found")
+
+
+def to_16_prop_a1(frame: bytes) -> bytes:
+    """Strip the five EPCs omitted by hardware in post-write 0xA1 frames."""
+
+    if len(frame) < 3 or frame[0] != 0xA1 or frame[1] + 3 != len(frame):
+        return frame
+    result = frame
+    for epc in POST_WRITE_OMITTED_EPCS:
+        payload = result[3:]
+        offset = 0
+        while offset < len(payload):
+            value_length = payload[offset + 2]
+            end = offset + 3 + value_length
+            if offset + 3 > len(payload) or end > len(payload):
+                return frame
+            if int.from_bytes(payload[offset : offset + 2], "big") == epc:
+                result = without_epc(result, epc)
+                break
+            offset = end
+    return result
 
 
 class PapagzClientTests(unittest.IsolatedAsyncioTestCase):
@@ -562,6 +607,121 @@ class PapagzClientTests(unittest.IsolatedAsyncioTestCase):
             await client.async_read_snapshot()
 
         self.assertTrue(transport.disconnected)
+
+    async def test_non_targeted_command_confirms_immediately_on_16_prop_a1_and_delayed_indication(
+        self,
+    ) -> None:
+        heat_21 = A1.replace(bytes.fromhex("b3000113"), bytes.fromhex("b3000115"))
+        heat_21_16prop = to_16_prop_a1(heat_21)
+        self.assertEqual(heat_21_16prop[2], 16)
+
+        class DelayedIndicationGatt(CommandGattTransport):
+            async def write_gatt_char(self, uuid: str, data: bytes, *, response=None) -> None:
+                self.writes.append(bytes(data))
+                assert self.callback is not None
+                loop = asyncio.get_running_loop()
+                for confirmation in self.confirmations:
+                    loop.call_later(0.01, self.callback, None, bytearray(confirmation))
+
+        transport = DelayedIndicationGatt(
+            initial_state=A1, confirmation=heat_21_16prop
+        )
+        connector_calls = 0
+
+        def connector(*_args, **_kwargs):
+            nonlocal connector_calls
+            connector_calls += 1
+            return _resolved(transport)
+
+        client = PapagzClient(
+            address="route-address",
+            ble_device=object(),
+            connector=connector,
+            indication_timeout=0.1,
+        )
+
+        state = await client.async_write_command(
+            bytes.fromhex("a00c0380000130b0000143b3000115"),
+            expected=CommandIntent(
+                power=True, mode=HvacMode.HEAT, target_temperature=21, aux_heat=True
+            ),
+            readback_epcs=frozenset(),
+        )
+
+        self.assertEqual(connector_calls, 1)
+        self.assertEqual(state.target_temperature, 21.0)
+        self.assertTrue(state.aux_heat)
+        self.assertNotIn(0x6C01, state.properties)
+
+    async def test_explicit_6c01_write_verifies_via_single_read_only_b008_when_omitted(
+        self,
+    ) -> None:
+        aux_off_full = A1.replace(bytes.fromhex("6c010101"), bytes.fromhex("6c010100"))
+        aux_off_16prop = to_16_prop_a1(aux_off_full)
+        write_transport = CommandGattTransport(
+            initial_state=A1, confirmation=aux_off_16prop
+        )
+
+        class ReadOnlySnapshotGatt(FakeGattTransport):
+            def __init__(self, frames: tuple[bytes, ...]) -> None:
+                super().__init__(frames=frames)
+                self.writes: list[bytes] = []
+
+            async def write_gatt_char(self, uuid: str, data: bytes, *, response=None) -> None:
+                self.writes.append(bytes(data))
+                raise AssertionError("readback must never replay write")
+
+        readback_transport = ReadOnlySnapshotGatt(frames=(B1, aux_off_full))
+        transports = iter((write_transport, readback_transport))
+        connector_calls = 0
+
+        def connector(*_args, **_kwargs):
+            nonlocal connector_calls
+            connector_calls += 1
+            return _resolved(next(transports))
+
+        client = PapagzClient(
+            address="route-address",
+            ble_device=object(),
+            connector=connector,
+            indication_timeout=0.05,
+        )
+
+        state = await client.async_write_command(
+            bytes.fromhex("a00802800001306c010100"),
+            expected=CommandIntent(power=True, mode=HvacMode.HEAT, aux_heat=False),
+            readback_epcs=frozenset({0x6C01}),
+        )
+
+        self.assertEqual(connector_calls, 2)
+        self.assertEqual(len(write_transport.writes), 1)
+        self.assertEqual(readback_transport.writes, [])
+        self.assertTrue(write_transport.disconnected)
+        self.assertTrue(readback_transport.disconnected)
+        self.assertIs(state.aux_heat, False)
+        self.assertEqual(state.properties[0x6C01], b"\x00")
+
+        # Mismatching 0xB008 readback raises UnconfirmedWriteError without replaying
+        write_transport_2 = CommandGattTransport(
+            initial_state=A1, confirmation=aux_off_16prop
+        )
+        mismatch_readback = ReadOnlySnapshotGatt(frames=(B1, A1))
+        transports_2 = iter((write_transport_2, mismatch_readback))
+        client_2 = PapagzClient(
+            address="route-address",
+            ble_device=object(),
+            connector=lambda *_args, **_kwargs: _resolved(next(transports_2)),
+            indication_timeout=0.05,
+        )
+        with self.assertRaises(UnconfirmedWriteError) as raised:
+            await client_2.async_write_command(
+                bytes.fromhex("a00802800001306c010100"),
+                expected=CommandIntent(power=True, mode=HvacMode.HEAT, aux_heat=False),
+                readback_epcs=frozenset({0x6C01}),
+            )
+        self.assertTrue(raised.exception.write_attempted)
+        self.assertEqual(len(write_transport_2.writes), 1)
+        self.assertEqual(mismatch_readback.writes, [])
 
 
 async def _resolved(value):

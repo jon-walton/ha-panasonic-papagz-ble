@@ -193,9 +193,24 @@ class CommandIntent:
             aux_heat=aux_heat if aux_heat is not None else self.aux_heat,
         )
 
-    def matches(self, state: ConfirmedState) -> bool:
+    def matches(
+        self,
+        state: ConfirmedState,
+        *,
+        allow_omitted_epcs: frozenset[int] = frozenset(),
+    ) -> bool:
         """Return whether confirmed state satisfies every declared field."""
 
+        illumination_matches = (
+            self.illumination is None
+            or (0xC101 not in state.properties and 0xC101 in allow_omitted_epcs)
+            or state.illumination == self.illumination
+        )
+        aux_heat_matches = (
+            self.aux_heat is None
+            or (0x6C01 not in state.properties and 0x6C01 in allow_omitted_epcs)
+            or state.aux_heat == self.aux_heat
+        )
         return (
             (self.power is None or state.power is self.power)
             and (self.mode is None or state.mode == self.mode)
@@ -215,11 +230,8 @@ class CommandIntent:
             and (self.preset is None or state.preset_mode == self.preset)
             and (self.nanoe is None or state.nanoe == self.nanoe)
             and (self.alone_nanoe is None or state.alone_nanoe == self.alone_nanoe)
-            and (
-                self.illumination is None
-                or state.illumination == self.illumination
-            )
-            and (self.aux_heat is None or state.aux_heat == self.aux_heat)
+            and illumination_matches
+            and aux_heat_matches
         )
 
 
@@ -229,6 +241,7 @@ class PlannedCommand:
 
     frame: bytes
     expected: CommandIntent
+    readback_epcs: frozenset[int] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -395,6 +408,50 @@ class ConfirmedState:
                 previous.moist_cool
                 if 0x6E01 not in self.properties
                 else self.moist_cool
+            ),
+        )
+
+    def with_retained_optional_state(
+        self, previous: ConfirmedState | None
+    ) -> ConfirmedState:
+        """Retain omitted optional EPC fields without synthesizing raw properties."""
+
+        if previous is None:
+            return self
+        retained = self.with_retained_preset_bits(previous)
+        return replace(
+            retained,
+            nanoe=previous.nanoe if 0xF201 not in self.properties else self.nanoe,
+            alone_nanoe=(
+                previous.alone_nanoe
+                if 0xC401 not in self.properties
+                else self.alone_nanoe
+            ),
+            illumination=(
+                previous.illumination
+                if 0xC101 not in self.properties
+                else self.illumination
+            ),
+            aux_heat=(
+                previous.aux_heat if 0x6C01 not in self.properties else self.aux_heat
+            ),
+            fault_active=(
+                previous.fault_active
+                if 0x8800 not in self.properties
+                else self.fault_active
+            ),
+            error_code=(
+                previous.error_code
+                if 0x8400 not in self.properties
+                else self.error_code
+            ),
+            run_forbidden=(
+                previous.run_forbidden
+                if 0x8400 not in self.properties
+                else self.run_forbidden
+            ),
+            humidity=(
+                previous.humidity if 0x7A01 not in self.properties else self.humidity
             ),
         )
 
@@ -1380,6 +1437,15 @@ def plan_command(
     ):
         expected_aux_heat = confirmed_state.aux_heat
 
+    readback_epcs: set[int] = set()
+    if intent.aux_heat is not None or intent.preset in (
+        PresetMode.BOOST,
+        PresetMode.MOIST_COOL,
+    ):
+        readback_epcs.add(0x6C01)
+    if intent.illumination is not None or intent.preset == PresetMode.SLEEP:
+        readback_epcs.add(0xC101)
+
     return PlannedCommand(
         frame=frame,
         expected=CommandIntent(
@@ -1395,6 +1461,7 @@ def plan_command(
             illumination=expected_illumination,
             aux_heat=expected_aux_heat,
         ),
+        readback_epcs=frozenset(readback_epcs),
     )
 
 

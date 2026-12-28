@@ -264,6 +264,7 @@ class PapagzClient:
         *,
         expected: CommandIntent,
         expected_identity: Identity | None = None,
+        readback_epcs: frozenset[int] = frozenset(),
     ) -> ConfirmedState:
         """Write one frame once and return only a matching confirmed A1 state.
 
@@ -330,7 +331,10 @@ class PapagzClient:
                     pre_write_state = _scale_state_temperature(
                         capabilities, collection.state
                     )
-                    collection.expect(expected)
+                    collection.expect(
+                        expected,
+                        allow_omitted_epcs=frozenset({0x6C01, 0xC101}),
+                    )
                     awaiting_confirmation = True
                 except asyncio.CancelledError:
                     await self._cleanup_transport(
@@ -430,7 +434,35 @@ class PapagzClient:
                     raise UnconfirmedWriteError(
                         "the GATT write completed without a matching A1 confirmation"
                     )
-                return _scale_state_temperature(capabilities, collection.state)
+                missing_readback = readback_epcs - set(collection.state.properties)
+                if not missing_readback:
+                    return _scale_state_temperature(capabilities, collection.state)
+
+                await self._cleanup_transport(transport, notify_started=notify_started)
+                transport = None
+                notify_started = False
+                try:
+                    snapshot = await self._async_read_snapshot_unlocked(
+                        expected_identity=expected_identity
+                    )
+                except (MissingIdentityError, MissingStateError, ProtocolError) as exc:
+                    raise UnconfirmedWriteError(
+                        f"the fresh-connection 0xB008 readback failed: {exc}"
+                    ) from exc
+                except GattTransportError as exc:
+                    raise GattTransportError(str(exc), write_attempted=True) from exc
+
+                if not readback_epcs.issubset(snapshot.state.properties) or not (
+                    expected.matches(
+                        snapshot.state,
+                        allow_omitted_epcs=frozenset({0x6C01, 0xC101})
+                        - readback_epcs,
+                    )
+                ):
+                    raise UnconfirmedWriteError(
+                        "the fresh-connection 0xB008 readback did not confirm the written state"
+                    )
+                return snapshot.state
             finally:
                 await self._cleanup_transport(transport, notify_started=notify_started)
 
@@ -440,76 +472,88 @@ class PapagzClient:
         """Subscribe, trigger, and return one complete confirmed snapshot."""
 
         async with self._lock:
-            transport: Any | None = None
-            notify_started = False
-            collection = PapagzIndicationCollection(require_identity=True)
+            return await self._async_read_snapshot_unlocked(ble_device=ble_device)
+
+    async def _async_read_snapshot_unlocked(
+        self,
+        *,
+        ble_device: Any | None = None,
+        expected_identity: Identity | None = None,
+    ) -> AirConditionerSnapshot:
+        """Subscribe, trigger, and return one complete confirmed snapshot."""
+
+        transport: Any | None = None
+        notify_started = False
+        collection = PapagzIndicationCollection(require_identity=True)
+
+        try:
+            try:
+                deadline = asyncio.get_running_loop().time() + self._connect_timeout
+                transport = await self._connect(
+                    self._resolve_ble_device(ble_device=ble_device)
+                )
+                remaining = max(0.0, deadline - asyncio.get_running_loop().time())
+                await start_indication_subscription(
+                    transport, collection, timeout=remaining
+                )
+                notify_started = True
+                remaining = max(0.0, deadline - asyncio.get_running_loop().time())
+                capability_bytes = await asyncio.wait_for(
+                    transport.read_gatt_char(READ_CHARACTERISTIC_UUID),
+                    timeout=remaining,
+                )
+                capabilities = decode_capabilities(capability_bytes)
+            except (PapagzClientError, ProtocolError):
+                raise
+            except TimeoutError:
+                raise GattTransportError(
+                    f"PAPAGZ GATT setup for {self.address} exceeded "
+                    f"{self._connect_timeout:g}s"
+                ) from None
+            except Exception as exc:
+                _LOGGER.warning(
+                    "PAPAGZ GATT failure for %s during poll setup: %s",
+                    self.address,
+                    exc,
+                )
+                raise GattTransportError(
+                    f"PAPAGZ GATT poll failed for {self.address}: {exc}"
+                ) from exc
 
             try:
-                try:
-                    deadline = asyncio.get_running_loop().time() + self._connect_timeout
-                    transport = await self._connect(
-                        self._resolve_ble_device(ble_device=ble_device)
-                    )
-                    remaining = max(0.0, deadline - asyncio.get_running_loop().time())
-                    await start_indication_subscription(
-                        transport, collection, timeout=remaining
-                    )
-                    notify_started = True
-                    remaining = max(0.0, deadline - asyncio.get_running_loop().time())
-                    capability_bytes = await asyncio.wait_for(
-                        transport.read_gatt_char(READ_CHARACTERISTIC_UUID),
-                        timeout=remaining,
-                    )
-                    capabilities = decode_capabilities(capability_bytes)
-                except (PapagzClientError, ProtocolError):
-                    raise
-                except TimeoutError:
-                    raise GattTransportError(
-                        f"PAPAGZ GATT setup for {self.address} exceeded "
-                        f"{self._connect_timeout:g}s"
-                    ) from None
-                except Exception as exc:
-                    _LOGGER.warning(
-                        "PAPAGZ GATT failure for %s during poll setup: %s",
-                        self.address,
-                        exc,
-                    )
-                    raise GattTransportError(
-                        f"PAPAGZ GATT poll failed for {self.address}: {exc}"
-                    ) from exc
-
-                try:
-                    await collection.wait(self._indication_timeout)
-                except TimeoutError:
-                    if collection.identity is None:
-                        raise MissingIdentityError(
-                            "timed out waiting for the B1 DevID identity indication"
-                        ) from None
-                    raise MissingStateError(
-                        "timed out waiting for the A1 confirmed-state indication"
-                    ) from None
-                if collection.protocol_error is not None:
-                    raise collection.protocol_error
+                await collection.wait(self._indication_timeout)
+            except TimeoutError:
                 if collection.identity is None:
                     raise MissingIdentityError(
-                        "no B1 DevID identity indication was received"
-                    )
-                if collection.state is None:
-                    raise MissingStateError(
-                        "no A1 confirmed-state indication was received"
-                    )
-                self._validate_route(
-                    identity=collection.identity, capabilities=capabilities
+                        "timed out waiting for the B1 DevID identity indication"
+                    ) from None
+                raise MissingStateError(
+                    "timed out waiting for the A1 confirmed-state indication"
+                ) from None
+            if collection.protocol_error is not None:
+                raise collection.protocol_error
+            if collection.identity is None:
+                raise MissingIdentityError(
+                    "no B1 DevID identity indication was received"
                 )
-            finally:
-                await self._cleanup_transport(transport, notify_started=notify_started)
-
-            capability_payload = bytes(capability_bytes).decode("ascii").strip()
-            scaled_state = _scale_state_temperature(capabilities, collection.state)
-            return AirConditionerSnapshot(
-                address=self.address,
+            if collection.state is None:
+                raise MissingStateError(
+                    "no A1 confirmed-state indication was received"
+                )
+            self._validate_route(
                 identity=collection.identity,
                 capabilities=capabilities,
-                state=scaled_state,
-                capability_payload=capability_payload,
+                expected_identity=expected_identity,
             )
+        finally:
+            await self._cleanup_transport(transport, notify_started=notify_started)
+
+        capability_payload = bytes(capability_bytes).decode("ascii").strip()
+        scaled_state = _scale_state_temperature(capabilities, collection.state)
+        return AirConditionerSnapshot(
+            address=self.address,
+            identity=collection.identity,
+            capabilities=capabilities,
+            state=scaled_state,
+            capability_payload=capability_payload,
+        )

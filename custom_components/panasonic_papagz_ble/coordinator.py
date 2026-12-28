@@ -244,7 +244,7 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
         previous_state = previous_snapshot.state if previous_snapshot else None
         snapshot = replace(
             snapshot,
-            state=snapshot.state.with_retained_preset_bits(previous_state),
+            state=snapshot.state.with_retained_optional_state(previous_state),
         )
         self._latest_confirmed_snapshot = snapshot
         self.identity = snapshot.identity
@@ -346,6 +346,7 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
                             frame,
                             expected=expected_intent,
                             expected_identity=self._expected_identity,
+                            readback_epcs=planned.readback_epcs,
                         )
                     except Exception as exc:
                         write_attempted = bool(

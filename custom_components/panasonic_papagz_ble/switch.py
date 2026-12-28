@@ -68,9 +68,11 @@ class PAPAGZNanoeSwitch(PAPAGZFeatureSwitch):
         if self.coordinator.data is None:
             return None
         state = self.coordinator.data.state
+        if not state.power:
+            return False
         if state.nanoe is None:
             return None
-        return state.power and state.nanoe
+        return state.nanoe
 
     async def async_turn_on(self, **_kwargs: Any) -> None:
         """Start normal or standalone nanoeX operation by confirmed state."""

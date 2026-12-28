@@ -25,9 +25,11 @@ class PapagzIndicationCollection:
         *,
         require_identity: bool = False,
         expected_state: CommandIntent | None = None,
+        allow_omitted_epcs: frozenset[int] = frozenset(),
     ) -> None:
         self.require_identity = require_identity
         self.expected_state = expected_state
+        self.allow_omitted_epcs = allow_omitted_epcs
         self._previous_state: ConfirmedState | None = None
         self.identity: Identity | None = None
         self.state: ConfirmedState | None = None
@@ -36,13 +38,18 @@ class PapagzIndicationCollection:
         self.complete = asyncio.Event()
 
     def expect(
-        self, expected_state: CommandIntent, *, require_identity: bool = False
+        self,
+        expected_state: CommandIntent,
+        *,
+        require_identity: bool = False,
+        allow_omitted_epcs: frozenset[int] = frozenset(),
     ) -> None:
         """Reset collection for a later phase on the same subscription."""
 
         self.require_identity = require_identity
         self._previous_state = self.state
         self.expected_state = expected_state
+        self.allow_omitted_epcs = allow_omitted_epcs
         self.identity = None
         self.state = None
         self.saw_unmatched_state = False
@@ -59,10 +66,12 @@ class PapagzIndicationCollection:
             if raw[0] == 0xB1:
                 self.identity = decode_identity(raw)
             elif raw[0] == 0xA1:
-                candidate = decode_confirmed_state(raw).with_retained_preset_bits(
+                candidate = decode_confirmed_state(raw).with_retained_optional_state(
                     self._previous_state
                 )
-                if self.expected_state is None or self.expected_state.matches(candidate):
+                if self.expected_state is None or self.expected_state.matches(
+                    candidate, allow_omitted_epcs=self.allow_omitted_epcs
+                ):
                     self.state = candidate
                 else:
                     self.saw_unmatched_state = True
