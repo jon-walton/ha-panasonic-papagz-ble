@@ -123,6 +123,8 @@ class ConfirmedStateTests(unittest.TestCase):
         self.assertFalse(state.fault_active)
         self.assertEqual(state.error_code, "0000")
         self.assertEqual(state.run_forbidden, 0)
+        self.assertIsNone(state.humidity)
+        self.assertNotIn(0x7A01, state.unknown_properties)
 
     def test_normalizes_intermediate_long_scale_fan_values(self) -> None:
         frame = bytes.fromhex(
@@ -159,6 +161,20 @@ class ConfirmedStateTests(unittest.TestCase):
 
         self.assertEqual(decode_confirmed_state(h11).error_code, "H11")
         self.assertEqual(decode_confirmed_state(f99).error_code, "F99")
+
+    def test_decodes_only_valid_observed_humidity_values(self) -> None:
+        base = bytes.fromhex(
+            "8000013084000a2a00000b01000000000088000142a0000141b0000143"
+            "b30001130d0101431201030000006b0101006c0101016d0101006e010100"
+            "6f0101007f011443532d3234000053e42e0000000a000000000000c0010100"
+            "c1010100c4010100c80103000168c90103000168f201022000f4010141"
+        )
+        for raw, expected in ((0, 0), (37, 37), (100, 100), (255, None)):
+            with self.subTest(raw=raw):
+                payload = base + bytes.fromhex("7a0101") + bytes((raw,))
+                frame = b"\xa1" + bytes((len(payload), 22)) + payload
+
+                self.assertEqual(decode_confirmed_state(frame).humidity, expected)
 
     def test_decodes_second_golden_temperature_and_vane_values(self) -> None:
         unit_one = bytes.fromhex(
@@ -254,6 +270,20 @@ class MalformedInputTests(unittest.TestCase):
             r"capability payload must contain 6 comma-separated integers, got 5",
         ):
             decode_capabilities("0,83,228,46,0")
+
+    def test_humidity_requires_one_byte_in_the_supported_range(self) -> None:
+        payload = bytes.fromhex(
+            "80000130b0000143b3000113a0000141f40101410d010143"
+        )
+        for humidity, message in (
+            (b"\x25\x00", "must be 1 byte, got 2"),
+            (b"\x65", "unsupported value 0x65"),
+        ):
+            with self.subTest(humidity=humidity):
+                invalid = payload + bytes.fromhex("7a01") + bytes((len(humidity),)) + humidity
+                frame = b"\xa1" + bytes((len(invalid), 7)) + invalid
+                with self.assertRaisesRegex(MalformedFrameError, message):
+                    decode_confirmed_state(frame)
 
     def test_unknown_epc_is_retained_without_breaking_known_state(self) -> None:
         payload = bytes.fromhex(

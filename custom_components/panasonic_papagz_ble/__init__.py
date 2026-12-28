@@ -44,7 +44,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
     await hass.config_entries.async_forward_entry_setups(
-        entry, (Platform.CLIMATE, Platform.BUTTON)
+        entry,
+        (
+            Platform.CLIMATE,
+            Platform.BUTTON,
+            Platform.BINARY_SENSOR,
+            Platform.SENSOR,
+        ),
     )
     request_refresh = getattr(
         coordinator, "async_request_refresh", coordinator.async_refresh
@@ -79,7 +85,13 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     from homeassistant.const import Platform
 
     unloaded = await hass.config_entries.async_unload_platforms(
-        entry, (Platform.CLIMATE, Platform.BUTTON)
+        entry,
+        (
+            Platform.CLIMATE,
+            Platform.BUTTON,
+            Platform.BINARY_SENSOR,
+            Platform.SENSOR,
+        ),
     )
     if unloaded:
         hass.data[DOMAIN].pop(entry.entry_id, None)
