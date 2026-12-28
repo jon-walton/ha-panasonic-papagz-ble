@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import asyncio
+from typing import TYPE_CHECKING, Any
 
 from .const import (
     CONF_ADDRESS,
@@ -18,10 +19,9 @@ if TYPE_CHECKING:
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    """Read the unit once, then expose a per-entry coordinator and climate entity."""
+    """Expose the entry immediately, then read confirmed state in the background."""
 
     from homeassistant.const import Platform
-    from homeassistant.exceptions import ConfigEntryNotReady
 
     from .coordinator import PAPAGZCoordinator
 
@@ -32,24 +32,36 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             CONF_BEEP_ON_COMMAND,
             DEFAULT_BEEP_ON_COMMAND,
         ),
+        expected_identity=_identity_from_entry(entry),
     )
-    try:
-        await coordinator.async_config_entry_first_refresh()
-    except Exception as exc:
-        raise ConfigEntryNotReady(str(exc)) from exc
-
-    if coordinator.data.capabilities.temperature_step != 1.0:
-        raise ConfigEntryNotReady(
-            "this air conditioner uses an unsupported fractional temperature step"
-        )
-    if entry.unique_id and coordinator.data.identity.dev_id != entry.unique_id:
-        raise ConfigEntryNotReady(
-            "the BLE address resolved to a different PAPAGZ DevID; leaving the entry unavailable"
-        )
 
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
     await hass.config_entries.async_forward_entry_setups(entry, (Platform.CLIMATE,))
+    request_refresh = getattr(
+        coordinator, "async_request_refresh", coordinator.async_refresh
+    )
+    refresh = request_refresh()
+    create_task = getattr(hass, "async_create_task", None)
+    if callable(create_task):
+        coordinator.initial_refresh_task = create_task(refresh)
+    else:  # Offline public-seam tests use a minimal hass object.
+        coordinator.initial_refresh_task = asyncio.create_task(refresh)
     return True
+
+
+def _identity_from_entry(entry: Any) -> Identity:
+    """Build stable display identity from config-entry data already proven by setup."""
+
+    from .const import CONF_CATEGORY, CONF_DEV_ID, CONF_MAC, CONF_MODEL
+    from .protocol import Identity
+
+    dev_id = entry.data.get(CONF_DEV_ID) or entry.unique_id
+    if not dev_id:
+        raise ValueError("PAPAGZ config entry has no DevID")
+    model = entry.data.get(CONF_MODEL) or dev_id.partition("_0900_")[2]
+    mac = entry.data.get(CONF_MAC) or dev_id.partition("_")[0]
+    category = entry.data.get(CONF_CATEGORY) or "0900"
+    return Identity(dev_id=dev_id, mac=mac, category=category, model=model)
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:

@@ -41,7 +41,7 @@ class PAPAGZClimate(CoordinatorEntity[PAPAGZCoordinator], ClimateEntity):
         | ClimateEntityFeature.TURN_ON
         | ClimateEntityFeature.TURN_OFF
     )
-    _attr_temperature_unit = UnitOfTemperature.CELSIUS
+    _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
     _attr_hvac_modes = [
         HVACMode.OFF,
         HVACMode.AUTO,
@@ -55,7 +55,9 @@ class PAPAGZClimate(CoordinatorEntity[PAPAGZCoordinator], ClimateEntity):
 
     def __init__(self, coordinator: PAPAGZCoordinator) -> None:
         super().__init__(coordinator)
-        identity = coordinator.data.identity
+        identity = coordinator.identity
+        if identity is None:
+            raise ValueError("PAPAGZ coordinator has no entry identity")
         self._attr_unique_id = identity.dev_id
         self._attr_device_info = {
             "identifiers": {(DOMAIN, identity.dev_id)},
@@ -110,21 +112,25 @@ class PAPAGZClimate(CoordinatorEntity[PAPAGZCoordinator], ClimateEntity):
         return self.coordinator.available
 
     @property
-    def hvac_mode(self) -> HVACMode:
+    def hvac_mode(self) -> HVACMode | None:
         """Return the latest confirmed HVAC mode, preserving OFF separately."""
 
+        if self.coordinator.data is None:
+            return None
         if not self.coordinator.data.state.power:
             return HVACMode.OFF
         return _HA_HVAC_MODES[self.coordinator.data.state.mode]
 
     @property
-    def target_temperature(self) -> float:
+    def native_target_temperature(self) -> float | None:
         """Return the latest confirmed whole-degree target."""
 
+        if self.coordinator.data is None:
+            return None
         return self.coordinator.data.state.target_temperature
 
     @property
-    def current_temperature(self) -> None:
+    def native_current_temperature(self) -> None:
         """PAPAGZ does not report a current room temperature."""
 
         return None

@@ -443,6 +443,49 @@ class ConfigFlowTests(unittest.IsolatedAsyncioTestCase):
             },
         )
 
+    async def test_entry_setup_does_not_wait_for_initial_ble_refresh(self) -> None:
+        never_finishes = asyncio.Event()
+
+        class BackgroundCoordinator:
+            def __init__(self, *_args, **kwargs) -> None:
+                self.identity = kwargs["expected_identity"]
+                self.data = None
+
+            async def async_refresh(self) -> None:
+                await never_finishes.wait()
+
+        class FakeConfigEntries:
+            async def async_forward_entry_setups(self, _entry, _platforms) -> None:
+                pass
+
+        hass = SimpleNamespace(
+            data={},
+            config_entries=FakeConfigEntries(),
+            async_create_task=lambda coroutine: asyncio.create_task(coroutine),
+        )
+        entry = SimpleNamespace(
+            entry_id="entry-one",
+            unique_id="B812DAFA44CC_0900_CS-Y18KT10N",
+            data={
+                "address": "address-one",
+                "dev_id": "B812DAFA44CC_0900_CS-Y18KT10N",
+                "mac": "B8:12:DA:FA:44:CC",
+                "category": "0900",
+                "model": "CS-Y18KT10N",
+            },
+            options={},
+        )
+
+        with patch(
+            "custom_components.panasonic_papagz_ble.coordinator.PAPAGZCoordinator",
+            BackgroundCoordinator,
+        ):
+            self.assertTrue(await asyncio.wait_for(async_setup_entry(hass, entry), 0.05))
+
+        coordinator = hass.data["panasonic_papagz_ble"]["entry-one"]
+        self.assertFalse(coordinator.initial_refresh_task.done())
+        coordinator.initial_refresh_task.cancel()
+
     async def test_nonconnectable_discovery_is_rejected_before_gatt(self) -> None:
         flow = PAPAGZConfigFlow()
         flow._client_factory = lambda **_kwargs: self.fail("GATT should not be opened")
@@ -516,7 +559,7 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
             )],
         )
         self.assertEqual(entity.hvac_mode, HVACMode.COOL)
-        self.assertEqual(entity.target_temperature, 21.0)
+        self.assertEqual(entity.native_target_temperature, 21.0)
 
     async def test_entries_apply_independent_live_options_without_connecting_on_edit(self) -> None:
         first_initial = DiscoveryGatt((b1_for("AAAAAAAAAAAA_0900_CS-Y18KT10N"), A1_OFF))
@@ -662,7 +705,7 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
             )],
         )
         self.assertTrue(coordinator.data.state.power)
-        self.assertEqual(entity.target_temperature, 23.0)
+        self.assertEqual(entity.native_target_temperature, 23.0)
 
     async def test_fan_only_rejects_temperature_without_writing(self) -> None:
         fan_only = A1.replace(bytes.fromhex("b0000143"), bytes.fromhex("b0000145"))
@@ -760,7 +803,7 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
             bytes.fromhex("a01405b300011580000130b0000142c4010100d0000141"),
         )
         self.assertEqual(entity.hvac_mode, HVACMode.COOL)
-        self.assertEqual(entity.target_temperature, 21.0)
+        self.assertEqual(entity.native_target_temperature, 21.0)
 
     async def test_cool_then_temperature_coalesces_from_confirmed_fan_only(self) -> None:
         fan_only = A1.replace(bytes.fromhex("b0000143"), bytes.fromhex("b0000145"))
@@ -789,7 +832,7 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(len(transport.writes), 1)
         self.assertEqual(entity.hvac_mode, HVACMode.COOL)
-        self.assertEqual(entity.target_temperature, 21.0)
+        self.assertEqual(entity.native_target_temperature, 21.0)
 
     async def test_queued_command_is_encoded_from_the_poll_fresh_state(self) -> None:
         fan_only = A1.replace(bytes.fromhex("b0000143"), bytes.fromhex("b0000145"))
@@ -1221,11 +1264,11 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
             entity.hvac_modes,
             [HVACMode.OFF, HVACMode.AUTO, HVACMode.COOL, HVACMode.HEAT, HVACMode.DRY, HVACMode.FAN_ONLY],
         )
-        self.assertEqual(entity.target_temperature, 19.0)
+        self.assertEqual(entity.native_target_temperature, 19.0)
         self.assertEqual(entity.min_temp, 16.0)
         self.assertEqual(entity.max_temp, 30.0)
         self.assertEqual(entity.target_temperature_step, 1.0)
-        self.assertIsNone(entity.current_temperature)
+        self.assertIsNone(entity.native_current_temperature)
         self.assertTrue(entity.supported_features & ClimateEntityFeature.TARGET_TEMPERATURE)
         self.assertTrue(entity.supported_features & ClimateEntityFeature.TURN_ON)
         self.assertTrue(entity.supported_features & ClimateEntityFeature.TURN_OFF)
@@ -1252,7 +1295,24 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(hacs["content_in_root"])
         self.assertTrue(hacs["render_readme"])
         self.assertTrue((root / "custom_components/panasonic_papagz_ble/manifest.json").is_file())
-        self.assertTrue((root / "custom_components/panasonic_papagz_ble/strings.json").is_file())
+        strings = json.loads(
+            (root / "custom_components/panasonic_papagz_ble/strings.json").read_text()
+        )
+        translation = json.loads(
+            (
+                root
+                / "custom_components/panasonic_papagz_ble/translations/en.json"
+            ).read_text()
+        )
+        friendly_label = "Beep when sending a command"
+        self.assertEqual(
+            strings["options"]["step"]["init"]["data"]["beep_on_command"],
+            friendly_label,
+        )
+        self.assertEqual(
+            translation["options"]["step"]["init"]["data"]["beep_on_command"],
+            friendly_label,
+        )
 
 
 if __name__ == "__main__":
