@@ -24,6 +24,14 @@ _Avoid_: feature mask, model capabilities
 The air-conditioner state decoded from an `0xA1` indication returned by the unit. Home Assistant presents this state rather than optimistically presenting a requested command as completed state.
 _Avoid_: optimistic state, requested state
 
+**Climate preset**:
+A mutually exclusive comfort behavior layered over a normal HVAC mode, such as Powerful, Sleep, or Moist Cool. A preset does not have a separate physical identity or connection.
+_Avoid_: scene, mode switch, operating mode
+
+**Special operation**:
+A firmware operation such as Internal Self-Clean or Sterilization whose state is represented by a dedicated EPC. It can temporarily shape or replace normal HVAC interaction, but its effect on normal controls must be based on observed confirmed state rather than assumed from the command alone.
+_Avoid_: preset, maintenance mode
+
 **Command transaction**:
 A serialized BLE session that connects, subscribes, obtains state, optionally writes one command frame, waits for readback, and disconnects.
 _Avoid_: persistent connection, poll request
