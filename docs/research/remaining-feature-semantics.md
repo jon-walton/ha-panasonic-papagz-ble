@@ -285,6 +285,21 @@ During normal HVAC operation, a nanoeX switch reads `RUN_STATUS == ON` and `NANO
 
 If the switch read raw `NANOE == 0x2000`, an air conditioner switched off from standalone nanoeX would incorrectly show the switch as on even though the operation is no longer running. Therefore the public switch state is **active nanoeX operation**, while the latent firmware latch remains internal protocol state. This also means toggling the switch off in standalone operation controls the same `RUN_STATUS` used by the climate entity, so the climate entity becomes `off` after confirmation.
 
+## Product decisions for the remaining feature plan
+
+- Fan controls use `auto`, `quiet`, `low`, `medium`, `high`, and `turbo`; the intermediate source values normalize to the nearest public mode.
+- Vane controls use descriptive fixed, swing, auto, and stop positions.
+- Presets use `boost`, `sleep`, and `moist_cool`; Home Assistant displays `moist_cool` as **Comfort Cool**.
+- Preset changes clear mutually incompatible preset fields. Selecting `none` clears the active preset while retaining ordinary climate mode and target temperature.
+- Raw/decoded protocol diagnostics are available only when a per-entry developer logging option is enabled. In that mode, the integration exposes the latest known/unknown `A1` properties through HA diagnostics and logs newly observed EPC/value combinations. It creates no speculative entities.
+- nanoeX is an active-operation switch. Standalone nanoeX is represented as the climate entity in fan-only mode, not as a separate purifier device.
+- Auxiliary Heat is available only in Heat mode. Panel illumination is writable independently of HVAC power.
+- Active Internal Self-Clean rejects ordinary mode, temperature, and fan changes. Its own control behavior and vane behavior remain blocked pending hardware verification.
+- Sterilization remains unexposed until its lifecycle and cancellation semantics are hardware-verified.
+- Humidity and other unsupported measurements are not created speculatively.
+- Fan writes while off remain a hardware decision. If both outcomes are possible, a per-entry option will decide whether fan selection preserves off state or turns the air conditioner on.
+- Every writable feature remains experimental until the designated Game Room unit completes a human-confirmed read/write/readback check.
+
 ## Bottom line
 
 The outgoing wire format for all three requested special operations is now specific enough to encode. The main planning uncertainties are not command bytes but **resulting peripheral state, completion/cancellation, and control exclusivity**. Those should stay in `needs-info`/hardware-verification tickets rather than be converted into assumed `RUN_STATUS` or `RUN_MODE` transitions.
