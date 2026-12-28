@@ -642,6 +642,39 @@ class CommandPlanningTests(unittest.TestCase):
         self.assertEqual(planned_moist_fan.expected.preset, PresetMode.MOIST_COOL)
         self.assertEqual(planned_moist_fan.expected.fan, FanMode.LOW)
 
+    def test_plan_command_keeps_expected_consistent_for_mixed_power_sleep_and_nanoe(
+        self,
+    ) -> None:
+        caps = decode_capabilities("0,83,228,46,0,0")
+        off_heat = self._golden_state(power=False, mode=HvacMode.HEAT)
+
+        # Active mode + power-preserving vane from OFF -> expected.power is True
+        planned_mode_vane = plan_command(
+            CommandIntent(mode=HvacMode.COOL, vertical_vane=VanePosition.AUTO),
+            confirmed_state=off_heat,
+            capabilities=caps,
+        )
+        self.assertEqual(planned_mode_vane.expected.power, True)
+
+        # turn_on + nanoe + aux_heat from OFF Heat -> valid Heat mode, not FAN_ONLY
+        planned_on_nanoe_aux = plan_command(
+            CommandIntent(power=True, nanoe=True, aux_heat=True),
+            confirmed_state=off_heat,
+            capabilities=caps,
+        )
+        self.assertEqual(planned_on_nanoe_aux.expected.mode, HvacMode.HEAT)
+        self.assertEqual(planned_on_nanoe_aux.expected.aux_heat, True)
+
+        # Sleep + illumination=True -> expected.illumination stays True matching 0xC101=00
+        on_cool = self._golden_state(power=True, mode=HvacMode.COOL)
+        planned_sleep_lit = plan_command(
+            CommandIntent(preset=PresetMode.SLEEP, illumination=True),
+            confirmed_state=on_cool,
+            capabilities=caps,
+        )
+        self.assertEqual(planned_sleep_lit.expected.illumination, True)
+        self.assertIn(bytes.fromhex("c1010100"), planned_sleep_lit.frame)
+
 
 if __name__ == "__main__":
     unittest.main()

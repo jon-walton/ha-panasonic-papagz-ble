@@ -1224,6 +1224,7 @@ def plan_command(
     elif (
         intent.nanoe is not None
         and not ordinary_nanoe_exit
+        and intent.power is None
         and (confirmed_state.alone_nanoe or not confirmed_state.power)
     ):
         effective_mode = HvacMode.FAN_ONLY
@@ -1294,14 +1295,6 @@ def plan_command(
         expected_nanoe = confirmed_state.nanoe
     expected_power = intent.power
     if intent.nanoe is not None:
-        ordinary_nanoe_exit = any(
-            (
-                intent.mode is not None,
-                intent.target_temperature is not None,
-                intent.fan is not None,
-                intent.preset is not None,
-            )
-        )
         standalone_request = (
             not ordinary_nanoe_exit
             and intent.power is None
@@ -1340,7 +1333,8 @@ def plan_command(
             else confirmed_state.target_temperature
         )
         expected_fan = intent.fan or FanMode.QUIET
-        expected_illumination = False
+        if expected_illumination is None:
+            expected_illumination = False
     elif intent.preset == PresetMode.NONE:
         expected_mode = intent.mode or confirmed_state.mode
         expected_temperature = int(
@@ -1351,6 +1345,13 @@ def plan_command(
     if intent.aux_heat is not None:
         expected_mode = intent.mode or confirmed_state.mode
     if expected_power is None and (
+        intent.mode is not None
+        or intent.target_temperature is not None
+        or intent.fan is not None
+        or intent.preset not in (None, PresetMode.NONE)
+    ):
+        expected_power = True
+    if expected_power is None and (
         intent.preset == PresetMode.NONE
         or intent.vertical_vane is not None
         or intent.horizontal_vane is not None
@@ -1358,13 +1359,6 @@ def plan_command(
         or intent.aux_heat is not None
     ):
         expected_power = confirmed_state.power
-    if expected_power is None and (
-        intent.mode is not None
-        or intent.target_temperature is not None
-        or intent.fan is not None
-        or intent.preset not in (None, PresetMode.NONE)
-    ):
-        expected_power = True
     resulting_power = expected_power
     if intent.mode is not None:
         resulting_power = True
