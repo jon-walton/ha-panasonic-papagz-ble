@@ -609,6 +609,20 @@ class CommandPlanningTests(unittest.TestCase):
         with self.assertRaises(ProtocolError):
             plan_command(aux_after_off, confirmed_state=on_heat, capabilities=caps)
 
+        # Merging another CommandIntent directly matches field-wise merging
+        combined = CommandIntent(mode=HvacMode.COOL, target_temperature=23).merged(
+            CommandIntent(fan=FanMode.QUIET, illumination=False)
+        )
+        self.assertEqual(
+            combined,
+            CommandIntent(
+                mode=HvacMode.COOL,
+                target_temperature=23,
+                fan=FanMode.QUIET,
+                illumination=False,
+            ),
+        )
+
     def test_plan_command_eliminates_split_brain_for_coalesced_compounds(self) -> None:
         caps = decode_capabilities("0,83,228,46,0,0")
 

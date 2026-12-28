@@ -282,19 +282,7 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
         loop = asyncio.get_running_loop()
         waiter: asyncio.Future[None] = loop.create_future()
         async with self._command_patch_lock:
-            self._pending_intent = self._pending_intent.merged(
-                power=intent.power,
-                mode=intent.mode,
-                target_temperature=intent.target_temperature,
-                fan=intent.fan,
-                vertical_vane=intent.vertical_vane,
-                horizontal_vane=intent.horizontal_vane,
-                preset=intent.preset,
-                nanoe=intent.nanoe,
-                alone_nanoe=intent.alone_nanoe,
-                illumination=intent.illumination,
-                aux_heat=intent.aux_heat,
-            )
+            self._pending_intent = self._pending_intent.merged(intent)
             self._pending_command_waiters.append(waiter)
             if self._command_flush_task is None:
                 self._command_flush_task = asyncio.create_task(
