@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import timedelta
 import logging
 from typing import Any
@@ -10,9 +11,13 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 
 from .client import AirConditionerSnapshot, PapagzClient
 from .const import DOMAIN
-from .protocol import ProtocolError
+from .protocol import HvacMode, ProtocolError, encode_command
 
 _LOGGER = logging.getLogger(__name__)
+
+
+class CommandValidationError(ValueError):
+    """A command request cannot be encoded meaningfully."""
 
 
 class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
@@ -33,6 +38,38 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
         )
         self.address = address
         self.client = client or PapagzClient(address=address, hass=hass)
+
+    async def async_write_command(
+        self,
+        *,
+        power: bool | None = None,
+        mode: HvacMode | None = None,
+        target_temperature: int | float | None = None,
+    ) -> None:
+        """Write one confirmed command and replace only confirmed state."""
+
+        try:
+            frame = encode_command(
+                power=power,
+                mode=mode,
+                target_temperature=target_temperature,
+                beep=True,
+            )
+        except ProtocolError as exc:
+            raise CommandValidationError(str(exc)) from exc
+        expected_power = power
+        if mode is not None or target_temperature is not None:
+            expected_power = True
+        expected_temperature = (
+            int(target_temperature) if target_temperature is not None else None
+        )
+        state = await self.client.async_write_command(
+            frame,
+            expected_power=expected_power,
+            expected_mode=mode,
+            expected_temperature=expected_temperature,
+        )
+        self.async_set_updated_data(replace(self.data, state=state))
 
     async def _async_update_data(self) -> AirConditionerSnapshot:
         """Read a fresh identity/capability/state snapshot from this unit."""
