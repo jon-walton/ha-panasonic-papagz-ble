@@ -29,9 +29,6 @@ from .protocol import ProtocolError
 class PAPAGZOptionsFlow(config_entries.OptionsFlow):
     """Edit one air conditioner's command and diagnostics options."""
 
-    def __init__(self, config_entry: config_entries.ConfigEntry) -> None:
-        self._config_entry = config_entry
-
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> Any:
         """Persist entry options without opening a BLE connection."""
 
@@ -85,7 +82,7 @@ class PAPAGZConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     ) -> PAPAGZOptionsFlow:
         """Return the per-entry Options flow."""
 
-        return PAPAGZOptionsFlow(config_entry)
+        return PAPAGZOptionsFlow()
 
     async def async_step_bluetooth(self, discovery_info: Any) -> Any:
         """Handle one Home Assistant Bluetooth discovery callback."""
