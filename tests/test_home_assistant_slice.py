@@ -311,7 +311,38 @@ class ConfigFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["data"]["mac"], "B8:12:DA:FA:44:CC")
         self.assertEqual(result["data"]["category"], "0900")
         self.assertEqual(result["data"]["model"], "CS-Y18KT10N")
+        self.assertEqual(result["title"], "Panasonic CS-Y18KT10N (44CC)")
         self.assertEqual(result["options"], {"beep_on_command": True})
+
+    async def test_fractional_temperature_capability_is_not_exposed_by_discovery(self) -> None:
+        class FractionalCapabilityGatt(DiscoveryGatt):
+            async def read_gatt_char(self, _uuid) -> bytes:
+                for frame in self.frames:
+                    self.callback(None, bytearray(frame))
+                return b"4,83,228,46,0,0"
+
+        flow = PAPAGZConfigFlow()
+        flow.hass = SimpleNamespace()
+        transport = FractionalCapabilityGatt((B1, A1))
+        flow._client_factory = lambda **kwargs: PapagzClient(
+            **kwargs,
+            connector=lambda *_args, **_kwargs: _resolved(transport),
+            indication_timeout=0.01,
+        )
+
+        result = await flow.async_step_bluetooth(
+            SimpleNamespace(
+                address="route",
+                name="PAPAGZ-CS-FRACTIONAL",
+                device=object(),
+                connectable=True,
+            )
+        )
+
+        self.assertEqual(
+            result, {"type": "abort", "reason": "unsupported_temperature_step"}
+        )
+        self.assertIsNone(flow._unique_id)
 
     async def test_discovery_without_b1_aborts_without_address_unique_id(self) -> None:
         flow = PAPAGZConfigFlow()
@@ -436,7 +467,7 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
             "address-one",
             client=PapagzClient(
                 address="address-one",
-                device=object(),
+                ble_device=object(),
                 connector=lambda *_args, **_kwargs: _resolved(transport),
                 indication_timeout=0.01,
             ),
@@ -462,7 +493,7 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
             "address-one",
             client=PapagzClient(
                 address="address-one",
-                device=object(),
+                ble_device=object(),
                 connector=lambda *_args, **_kwargs: _resolved(transport),
                 indication_timeout=0.01,
             ),
@@ -476,7 +507,7 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
             transport.writes,
             [(
                 "0000b006-0000-1000-8000-00805f9b34fb",
-                bytes.fromhex("a0100480000130b0000142b3000115d0000141"),
+                bytes.fromhex("a01405b300011580000130b0000142c4010100d0000141"),
                 True,
             )],
         )
@@ -504,7 +535,7 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
 
             return PapagzClient(
                 address=address,
-                device=object(),
+                ble_device=object(),
                 connector=connector,
                 indication_timeout=0.01,
                 **kwargs,
@@ -579,7 +610,7 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
             "address-one",
             client=PapagzClient(
                 address="address-one",
-                device=object(),
+                ble_device=object(),
                 connector=lambda *_args, **_kwargs: _resolved(transport),
                 indication_timeout=0.01,
             ),
@@ -595,7 +626,7 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
             transport.writes,
             [(
                 "0000b006-0000-1000-8000-00805f9b34fb",
-                bytes.fromhex("a00c0380000130b0000142b3000115"),
+                bytes.fromhex("a01004b300011580000130b0000142c4010100"),
                 True,
             )],
         )
@@ -608,7 +639,7 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
             "address-one",
             client=PapagzClient(
                 address="address-one",
-                device=object(),
+                ble_device=object(),
                 connector=lambda *_args, **_kwargs: _resolved(transport),
                 indication_timeout=0.01,
             ),
@@ -622,7 +653,7 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
             transport.writes,
             [(
                 "0000b006-0000-1000-8000-00805f9b34fb",
-                bytes.fromhex("a00c0380000130b3000117d0000141"),
+                bytes.fromhex("a00c03b300011780000130d0000141"),
                 True,
             )],
         )
@@ -637,7 +668,7 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
             "address-one",
             client=PapagzClient(
                 address="address-one",
-                device=object(),
+                ble_device=object(),
                 connector=lambda *_args, **_kwargs: _resolved(transport),
                 indication_timeout=0.01,
             ),
@@ -661,7 +692,7 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
             "address-one",
             client=PapagzClient(
                 address="address-one",
-                device=object(),
+                ble_device=object(),
                 connector=lambda *_args, **_kwargs: _resolved(transport),
                 indication_timeout=0.01,
             ),
@@ -683,7 +714,7 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
             "address-one",
             client=PapagzClient(
                 address="address-one",
-                device=object(),
+                ble_device=object(),
                 connector=lambda *_args, **_kwargs: _resolved(transport),
                 indication_timeout=0.01,
             ),
@@ -706,7 +737,7 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
             "address-one",
             client=PapagzClient(
                 address="address-one",
-                device=object(),
+                ble_device=object(),
                 connector=lambda *_args, **_kwargs: _resolved(transport),
                 indication_timeout=0.01,
             ),
@@ -722,8 +753,37 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(transport.writes), 1)
         self.assertEqual(
             transport.writes[0][1],
-            bytes.fromhex("a0100480000130b0000142b3000115d0000141"),
+            bytes.fromhex("a01405b300011580000130b0000142c4010100d0000141"),
         )
+        self.assertEqual(entity.hvac_mode, HVACMode.COOL)
+        self.assertEqual(entity.target_temperature, 21.0)
+
+    async def test_cool_then_temperature_coalesces_from_confirmed_fan_only(self) -> None:
+        fan_only = A1.replace(bytes.fromhex("b0000143"), bytes.fromhex("b0000145"))
+        confirmation = A1.replace(bytes.fromhex("b0000143"), bytes.fromhex("b0000142")).replace(
+            bytes.fromhex("b3000113"), bytes.fromhex("b3000115")
+        )
+        transport = ControlGatt(initial_state=fan_only, confirmations=(confirmation,))
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(transport),
+                indication_timeout=0.01,
+            ),
+            command_coalesce_delay=0.02,
+        )
+        await coordinator.async_refresh()
+        entity = PAPAGZClimate(coordinator)
+
+        mode_call = asyncio.create_task(entity.async_set_hvac_mode(HVACMode.COOL))
+        await asyncio.sleep(0)
+        temperature_call = asyncio.create_task(entity.async_set_temperature(temperature=21))
+        await asyncio.gather(mode_call, temperature_call)
+
+        self.assertEqual(len(transport.writes), 1)
         self.assertEqual(entity.hvac_mode, HVACMode.COOL)
         self.assertEqual(entity.target_temperature, 21.0)
 
@@ -748,7 +808,7 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
             "address-one",
             client=PapagzClient(
                 address="address-one",
-                device=object(),
+                ble_device=object(),
                 connector=connector,
                 indication_timeout=0.01,
             ),
@@ -789,7 +849,7 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
             "address-one",
             client=PapagzClient(
                 address="address-one",
-                device=object(),
+                ble_device=object(),
                 connector=first_connector,
                 indication_timeout=0.01,
             ),
@@ -800,7 +860,7 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
             "address-two",
             client=PapagzClient(
                 address="address-two",
-                device=object(),
+                ble_device=object(),
                 connector=second_connector,
                 indication_timeout=0.01,
             ),
@@ -845,7 +905,7 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
             "address-one",
             client=PapagzClient(
                 address="address-one",
-                device=object(),
+                ble_device=object(),
                 connector=connector,
                 indication_timeout=0.01,
             ),
@@ -884,7 +944,7 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
             "address-one",
             client=PapagzClient(
                 address="address-one",
-                device=object(),
+                ble_device=object(),
                 connector=connector,
                 indication_timeout=0.01,
             ),
@@ -910,7 +970,7 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
             "address-one",
             client=PapagzClient(
                 address="address-one",
-                device=object(),
+                ble_device=object(),
                 connector=connector,
                 indication_timeout=0.01,
             ),
@@ -939,7 +999,7 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
             "address-one",
             client=PapagzClient(
                 address="address-one",
-                device=object(),
+                ble_device=object(),
                 connector=lambda *_args, **_kwargs: _resolved(transport),
                 indication_timeout=0.01,
             ),
@@ -971,7 +1031,7 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
             "address-one",
             client=PapagzClient(
                 address="address-one",
-                device=object(),
+                ble_device=object(),
                 connector=connector,
                 indication_timeout=0.01,
             ),
@@ -993,7 +1053,7 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
             "address-two",
             client=PapagzClient(
                 address="address-two",
-                device=object(),
+                ble_device=object(),
                 connector=lambda *_args, **_kwargs: _resolved(write_transport),
                 indication_timeout=0.01,
             ),
@@ -1007,11 +1067,11 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_every_hvac_mode_and_off_has_a_complete_golden_write(self) -> None:
         cases = (
-            (HVACMode.AUTO, 0x41, "a00c0380000130b0000141d0000141"),
-            (HVACMode.COOL, 0x42, "a00c0380000130b0000142d0000141"),
-            (HVACMode.HEAT, 0x43, "a00c0380000130b0000143d0000141"),
-            (HVACMode.DRY, 0x44, "a00c0380000130b0000144d0000141"),
-            (HVACMode.FAN_ONLY, 0x45, "a00c0380000130b0000145d0000141"),
+            (HVACMode.AUTO, 0x41, "a01405b300011380000130b0000141c4010100d0000141"),
+            (HVACMode.COOL, 0x42, "a01405b300011380000130b0000142c4010100d0000141"),
+            (HVACMode.HEAT, 0x43, "a01405b300011380000130b0000143c4010100d0000141"),
+            (HVACMode.DRY, 0x44, "a01405b300011380000130b0000144c4010100d0000141"),
+            (HVACMode.FAN_ONLY, 0x45, "a0100480000130b0000145c4010100d0000141"),
             (HVACMode.OFF, None, "a0080280000131d0000141"),
         )
         for requested, mode_raw, expected in cases:
@@ -1028,7 +1088,7 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
                     "address-one",
                     client=PapagzClient(
                         address="address-one",
-                        device=object(),
+                        ble_device=object(),
                         connector=lambda *_args, **_kwargs: _resolved(transport),
                         indication_timeout=0.01,
                     ),
@@ -1050,7 +1110,7 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
             "address-one",
             client=PapagzClient(
                 address="address-one",
-                device=object(),
+                ble_device=object(),
                 connector=lambda *_args, **_kwargs: _resolved(transport),
                 indication_timeout=0.01,
             ),
@@ -1064,7 +1124,7 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
             transport.writes,
             [(
                 "0000b006-0000-1000-8000-00805f9b34fb",
-                bytes.fromhex("a00c0380000130b0000144d0000141"),
+                bytes.fromhex("a01405b300011380000130b0000144c4010100d0000141"),
                 True,
             )],
         )
@@ -1078,7 +1138,7 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
             "address-one",
             client=PapagzClient(
                 address="address-one",
-                device=object(),
+                ble_device=object(),
                 connector=lambda *_args, **_kwargs: _resolved(first_transport),
                 indication_timeout=0.01,
             ),
@@ -1088,7 +1148,7 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
             "address-two",
             client=PapagzClient(
                 address="address-two",
-                device=object(),
+                ble_device=object(),
                 connector=lambda *_args, **_kwargs: _resolved(second_transport),
                 indication_timeout=0.01,
             ),
@@ -1124,7 +1184,7 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
                     "address-one",
                     client=PapagzClient(
                         address="address-one",
-                        device=object(),
+                        ble_device=object(),
                         connector=lambda *_args, **_kwargs: _resolved(transport),
                         indication_timeout=0.01,
                     ),
@@ -1140,7 +1200,7 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
             "address-one",
             client=PapagzClient(
                 address="address-one",
-                device=object(),
+                ble_device=object(),
                 connector=lambda *_args, **_kwargs: _resolved(transport),
                 indication_timeout=0.01,
             ),
@@ -1149,6 +1209,9 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
         entity = PAPAGZClimate(coordinator)
 
         self.assertEqual(entity.unique_id, "AAAAAAAAAAAA_0900_CS-Y18KT10N")
+        self.assertEqual(
+            entity._attr_device_info["name"], "Panasonic CS-Y18KT10N (AAAA)"
+        )
         self.assertEqual(entity.hvac_mode, HVACMode.HEAT)
         self.assertEqual(
             entity.hvac_modes,

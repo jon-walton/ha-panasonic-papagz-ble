@@ -2,6 +2,7 @@ import unittest
 
 from custom_components.panasonic_papagz_ble.protocol import (
     FanMode,
+    CommandIntent,
     HvacMode,
     MalformedFrameError,
     VanePosition,
@@ -46,6 +47,12 @@ class CapabilityTests(unittest.TestCase):
         self.assertTrue(capabilities.supports_aux_heat)
         self.assertFalse(capabilities.supports_fresh_air)
 
+    def test_scales_raw_temperature_using_declared_circle_steps(self) -> None:
+        capabilities = decode_capabilities("4,83,228,46,0,0")
+
+        self.assertEqual(capabilities.temperature_step, 0.5)
+        self.assertEqual(capabilities.decode_temperature(38), 19.0)
+
 
 class ConfirmedStateTests(unittest.TestCase):
     def test_decodes_golden_a1_confirmed_state(self) -> None:
@@ -69,6 +76,27 @@ class ConfirmedStateTests(unittest.TestCase):
         self.assertEqual(state.error_code, "0000")
         self.assertEqual(state.run_forbidden, 0)
 
+    def test_decodes_ascii_vendor_error_codes_without_hex_doubling(self) -> None:
+        frame = bytes.fromhex(
+            "a17715"
+            "8000013084000a2a00000b01000000000088000142a0000141b0000143"
+            "b30001130d0101431201030000006b0101006c0101016d0101006e010100"
+            "6f0101007f011443532d3234000053e42e0000000a000000000000c0010100"
+            "c1010100c4010100c80103000168c90103000168f201022000f4010141"
+        )
+
+        h11 = frame.replace(
+            bytes.fromhex("84000a2a00000b010000000000"),
+            bytes.fromhex("84000a2a00000b010048313100"),
+        )
+        f99 = frame.replace(
+            bytes.fromhex("84000a2a00000b010000000000"),
+            bytes.fromhex("84000a2a00000b010046393900"),
+        )
+
+        self.assertEqual(decode_confirmed_state(h11).error_code, "H11")
+        self.assertEqual(decode_confirmed_state(f99).error_code, "F99")
+
     def test_decodes_second_golden_temperature_and_vane_values(self) -> None:
         unit_one = bytes.fromhex(
             "a17715"
@@ -90,35 +118,35 @@ class ConfirmedStateTests(unittest.TestCase):
 class CommandEncodingTests(unittest.TestCase):
     def test_encodes_exact_compound_heat_temperature_frame_with_beep(self) -> None:
         frame = encode_command(
-            power=True,
-            mode=HvacMode.HEAT,
-            target_temperature=21,
+            CommandIntent(power=True, mode=HvacMode.HEAT, target_temperature=21),
             beep=True,
         )
 
         self.assertEqual(
             frame.hex(),
-            "a0100480000130b0000143b3000115d0000141",
+            "a01405b300011580000130b0000143c4010100d0000141",
         )
 
     def test_encodes_exact_silent_compound_heat_temperature_frame(self) -> None:
         frame = encode_command(
-            power=True,
-            mode="heat",
-            target_temperature=21,
+            CommandIntent(power=True, mode=HvacMode.HEAT, target_temperature=21),
             beep=False,
         )
 
-        self.assertEqual(frame.hex(), "a00c0380000130b0000143b3000115")
+        self.assertEqual(frame.hex(), "a01004b300011580000130b0000143c4010100")
 
     def test_encodes_exact_power_frames_with_beep(self) -> None:
-        self.assertEqual(encode_command(power=True, beep=True).hex(), "a0080280000130d0000141")
-        self.assertEqual(encode_command(power=False, beep=True).hex(), "a0080280000131d0000141")
+        self.assertEqual(encode_command(CommandIntent(power=True), beep=True).hex(), "a0080280000130d0000141")
+        self.assertEqual(encode_command(CommandIntent(power=False), beep=True).hex(), "a0080280000131d0000141")
 
-    def test_encodes_mode_request_as_power_on_compound(self) -> None:
+    def test_encodes_mode_request_as_vendor_compound_with_confirmed_temperature(self) -> None:
         self.assertEqual(
-            encode_command(mode=HvacMode.COOL, beep=False).hex(),
-            "a0080280000130b0000142",
+            encode_command(
+                CommandIntent(mode=HvacMode.COOL),
+                confirmed_target_temperature=19,
+                beep=False,
+            ).hex(),
+            "a01004b300011380000130b0000142c4010100",
         )
 
 

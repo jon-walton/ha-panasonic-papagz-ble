@@ -81,7 +81,7 @@ class PAPAGZConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         client = self._client_factory(
             address=discovery_info.address,
             hass=self.hass,
-            device=discovery_info.device,
+            ble_device=discovery_info.device,
         )
         try:
             snapshot = await client.async_read_snapshot()
@@ -92,6 +92,9 @@ class PAPAGZConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         except Exception:
             # bleak-retry-connector can expose backend-specific exception types.
             return self.async_abort(reason="cannot_connect")
+
+        if snapshot.capabilities.temperature_step != 1.0:
+            return self.async_abort(reason="unsupported_temperature_step")
 
         identity = snapshot.identity
         await self.async_set_unique_id(identity.dev_id)
@@ -104,7 +107,7 @@ class PAPAGZConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         }
         self._abort_if_unique_id_configured(updates=data, reload_on_update=True)
         return self.async_create_entry(
-            title=f"Panasonic {identity.model}",
+            title=identity.display_name,
             data=data,
             options={CONF_BEEP_ON_COMMAND: DEFAULT_BEEP_ON_COMMAND},
         )

@@ -3,6 +3,8 @@
 This module deliberately has no Home Assistant or Bluetooth-library imports.
 """
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 from enum import StrEnum
 import json
@@ -69,6 +71,59 @@ class Identity:
     category: str
     model: str
 
+    @property
+    def display_name(self) -> str:
+        """Return a human-distinguishable name, including the MAC suffix."""
+
+        identifier = self.dev_id.partition("_")[0]
+        return f"Panasonic {self.model} ({identifier[-4:]})"
+
+
+@dataclass(frozen=True)
+class CommandIntent:
+    """Cohesive desired air-conditioner state for a command or readback."""
+
+    power: bool | None = None
+    mode: HvacMode | None = None
+    target_temperature: int | float | None = None
+
+    def merged(
+        self,
+        *,
+        power: bool | None = None,
+        mode: HvacMode | None = None,
+        target_temperature: int | float | None = None,
+    ) -> CommandIntent:
+        """Apply later intent, allowing off to supersede active fields."""
+
+        if power is False:
+            return CommandIntent(power=False)
+        return CommandIntent(
+            power=(
+                True
+                if mode is not None or target_temperature is not None
+                else self.power if power is None else power
+            ),
+            mode=mode if mode is not None else self.mode,
+            target_temperature=(
+                target_temperature
+                if target_temperature is not None
+                else self.target_temperature
+            ),
+        )
+
+    def matches(self, state: ConfirmedState) -> bool:
+        """Return whether confirmed state satisfies every declared field."""
+
+        return (
+            (self.power is None or state.power is self.power)
+            and (self.mode is None or state.mode == self.mode)
+            and (
+                self.target_temperature is None
+                or state.target_temperature == float(self.target_temperature)
+            )
+        )
+
 
 @dataclass(frozen=True)
 class Capabilities:
@@ -88,6 +143,11 @@ class Capabilities:
     supports_illumination: bool
     supports_sterilization: bool
     supports_aux_heat: bool
+
+    def decode_temperature(self, raw: int | float) -> float:
+        """Scale a raw WARN_SET value using the declared temperature step."""
+
+        return float(raw) * self.temperature_step
 
 
 @dataclass(frozen=True)
@@ -288,12 +348,17 @@ def _decode_diagnostics(properties: dict[int, bytes]) -> tuple[bool | None, str 
         raise MalformedFrameError(
             f"error-code property 0x8400 must be 10 bytes, got {len(error_value)}"
         )
-    text = error_value.hex()
-    prefix_byte = text[12:14]
-    prefix = "F" if prefix_byte == "46" else "H" if prefix_byte == "48" else ""
-    code = text[14:18]
-    error_code = prefix + code
-    return fault_active, error_code, int(text[18:20], 16)
+    prefix_byte = error_value[6]
+    prefix = chr(prefix_byte) if prefix_byte in (ord("F"), ord("H")) else ""
+    code_bytes = error_value[7:9]
+    if code_bytes == b"\x00\x00":
+        error_code = "0000"
+    else:
+        try:
+            error_code = prefix + code_bytes.decode("ascii")
+        except UnicodeDecodeError as exc:
+            raise MalformedFrameError("error-code property 0x8400 is not valid ASCII") from exc
+    return fault_active, error_code, error_value[9]
 
 
 def decode_confirmed_state(frame: bytes | bytearray | memoryview) -> ConfirmedState:
@@ -346,38 +411,50 @@ def _tlv(epc: int, value: bytes) -> bytes:
 
 
 def encode_command(
+    intent: CommandIntent,
     *,
-    power: bool | None = None,
-    mode: HvacMode | str | None = None,
-    target_temperature: int | float | None = None,
+    confirmed_target_temperature: int | float | None = None,
     beep: bool = False,
 ) -> bytes:
-    """Encode a complete ``0xA0`` command frame.
+    """Encode one cohesive intent as a complete ``0xA0`` command frame.
 
     Mode or temperature intent implicitly includes power-on, matching the verified
     compound command pattern. This function is pure wire encoding; no I/O is done.
     """
 
     parsed_mode: HvacMode | None = None
-    if mode is not None:
+    if intent.mode is not None:
         try:
-            parsed_mode = HvacMode(mode)
+            parsed_mode = HvacMode(intent.mode)
         except ValueError as exc:
-            raise ProtocolError(f"unsupported HVAC mode: {mode!r}") from exc
+            raise ProtocolError(f"unsupported HVAC mode: {intent.mode!r}") from exc
+
+    encoded_temperature = intent.target_temperature
+    if (
+        parsed_mode is not None
+        and parsed_mode != HvacMode.FAN_ONLY
+        and encoded_temperature is None
+    ):
+        encoded_temperature = confirmed_target_temperature
+        if encoded_temperature is None:
+            raise ProtocolError(
+                "a temperature-capable mode change requires a confirmed target temperature"
+            )
 
     temperature_raw: int | None = None
-    if target_temperature is not None:
-        if isinstance(target_temperature, bool) or not isinstance(
-            target_temperature, (int, float)
+    if encoded_temperature is not None:
+        if isinstance(encoded_temperature, bool) or not isinstance(
+            encoded_temperature, (int, float)
         ):
             raise ProtocolError("target temperature must be a whole-degree number")
-        if not float(target_temperature).is_integer():
+        if not float(encoded_temperature).is_integer():
             raise ProtocolError("target temperature must be a whole degree")
-        temperature_raw = int(target_temperature)
+        temperature_raw = int(encoded_temperature)
         if temperature_raw < 16 or temperature_raw > 30:
             raise ProtocolError("target temperature must be in the range 16..30")
 
     active_intent = parsed_mode is not None or temperature_raw is not None
+    power = intent.power
     if power is None:
         if not active_intent:
             raise ProtocolError("a command must contain power, mode, or temperature intent")
@@ -385,13 +462,16 @@ def encode_command(
     if power is False and active_intent:
         raise ProtocolError("power-off cannot be combined with mode or temperature intent")
 
+    # Keep the vendor compound ordering. WARN_SET precedes RUN_STATUS and
+    # RUN_MODE, while mode changes additionally clear standalone nanoe mode.
     properties: list[bytes] = []
+    if temperature_raw is not None:
+        properties.append(_tlv(0xB300, bytes((temperature_raw,))))
     if power is not None:
         properties.append(_tlv(0x8000, bytes((0x30 if power else 0x31,))))
     if parsed_mode is not None:
         properties.append(_tlv(0xB000, bytes((_HVAC_MODE_BYTES[parsed_mode],))))
-    if temperature_raw is not None:
-        properties.append(_tlv(0xB300, bytes((temperature_raw,))))
+        properties.append(_tlv(0xC401, b"\x00"))
     if beep:
         properties.append(_tlv(0xD000, bytes((0x41,))))
     if not properties:

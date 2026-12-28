@@ -6,7 +6,7 @@ from custom_components.panasonic_papagz_ble.client import (
     MissingStateError,
     PapagzClient,
 )
-from custom_components.panasonic_papagz_ble.protocol import HvacMode
+from custom_components.panasonic_papagz_ble.protocol import CommandIntent, HvacMode
 
 
 B1 = bytes.fromhex(
@@ -74,7 +74,7 @@ class PapagzClientTests(unittest.IsolatedAsyncioTestCase):
 
         client = PapagzClient(
             address="route-address",
-            device=object(),
+            ble_device=object(),
             connector=lambda *_args, **_kwargs: _resolved(transport),
             indication_timeout=0.05,
         )
@@ -103,16 +103,16 @@ class PapagzClientTests(unittest.IsolatedAsyncioTestCase):
 
         client = PapagzClient(
             address="route-address",
-            device=object(),
+            ble_device=object(),
             connector=connector,
             indication_timeout=0.01,
         )
 
         state = await client.async_write_command(
             bytes.fromhex("a0080280000130d0000141"),
-            expected_power=True,
-            expected_mode=HvacMode.HEAT,
-            expected_temperature=19,
+            expected=CommandIntent(
+                power=True, mode=HvacMode.HEAT, target_temperature=19
+            ),
         )
 
         self.assertTrue(state.power)
@@ -136,14 +136,15 @@ class PapagzClientTests(unittest.IsolatedAsyncioTestCase):
 
         client = PapagzClient(
             address="route-address",
-            device=object(),
+            ble_device=object(),
             connector=connector,
             indication_timeout=0.01,
         )
 
         with self.assertRaisesRegex(MissingStateError, "initial A1"):
             await client.async_write_command(
-                bytes.fromhex("a0080280000130d0000141"), expected_power=True
+                bytes.fromhex("a0080280000130d0000141"),
+                expected=CommandIntent(power=True),
             )
 
         self.assertEqual(connector_calls, 2)
@@ -167,7 +168,7 @@ class PapagzClientTests(unittest.IsolatedAsyncioTestCase):
 
         client = PapagzClient(
             address="route-address",
-            device=object(),
+            ble_device=object(),
             connector=connector,
             connect_timeout=15.0,
             indication_timeout=0.01,
@@ -176,7 +177,7 @@ class PapagzClientTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(GattTransportError) as raised:
             await client.async_write_command(
                 bytes.fromhex("a0080280000130d0000141"),
-                expected_power=True,
+                expected=CommandIntent(power=True),
             )
 
         self.assertTrue(raised.exception.write_attempted)
@@ -188,7 +189,7 @@ class PapagzClientTests(unittest.IsolatedAsyncioTestCase):
         transport = FakeGattTransport(frames=(A1,))
         client = PapagzClient(
             address="transient-address",
-            device=object(),
+            ble_device=object(),
             connector=lambda *_args, **_kwargs: _resolved(transport),
             indication_timeout=0.01,
         )

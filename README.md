@@ -6,7 +6,7 @@ This repository is a HACS-compatible custom integration. The installable code is
 
 ## Status and safety
 
-The integration discovers connectable advertisements named `PAPAGZ-CS*`, `PAPAGZ-CZ*`, or `PAPAGZ#*`, obtains the stable DevID over GATT, and exposes confirmed power, mode, and whole-degree target temperature. It does not expose a synthetic room temperature. Commands are confirmed by a matching `0xA1` indication and are never replayed automatically after a write attempt.
+The integration discovers connectable advertisements named `PAPAGZ-CS*`, `PAPAGZ-CZ*`, or `PAPAGZ#*`, obtains the stable DevID over GATT, and exposes confirmed power, mode, and whole-degree target temperature. Identical models are shown with the final DevID identifier characters so users can select the intended unit. The initial release deliberately refuses capability sets with fractional temperature steps rather than scaling unverified writes or exposing misleading climate metadata. It does not expose a synthetic room temperature. Commands are confirmed by a matching `0xA1` indication and are never replayed automatically after a write attempt.
 
 Automated tests use a fake GATT boundary and never access Bluetooth or a physical air conditioner. The standalone probe is read-only by default. A live write is a separate, explicitly guarded human workflow; no test, deployment command, or routine smoke test can invoke it implicitly.
 
@@ -72,7 +72,7 @@ python3 -m pip install -e '.[probe]'
 papagz-probe
 ```
 
-The read-only path discovers, connects, reads capability/identity/confirmed state, and disconnects. To perform a deliberately controlled reversible temperature test, follow the complete [live-probe workflow](docs/local-development.md#reversible-live-temperature-check). A physical display disagreement is a stop point, not a cue to send another command.
+The read-only path discovers, connects, reads capability/identity/confirmed state, and disconnects. To perform a deliberately controlled reversible temperature test, follow the complete [live-probe workflow](docs/local-development.md#reversible-live-temperature-check). The probe records and guards both original temperature and power. A unit that started OFF requires a two-command, human-invoked restoration plan; a physical display disagreement is a stop point, not a cue to send another command.
 
 ## Protocol reference
 

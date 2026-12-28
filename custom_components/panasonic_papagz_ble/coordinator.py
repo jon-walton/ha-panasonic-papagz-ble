@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from datetime import timedelta
 import logging
 from typing import Any, Callable
@@ -12,45 +12,13 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 
 from .client import AirConditionerSnapshot, PapagzClient, PapagzClientError
 from .const import DEFAULT_BEEP_ON_COMMAND, DOMAIN
-from .protocol import HvacMode, ProtocolError, encode_command
+from .protocol import CommandIntent, HvacMode, ProtocolError, encode_command
 
 _LOGGER = logging.getLogger(__name__)
 
 
 class CommandValidationError(ValueError):
     """A command request cannot be encoded meaningfully."""
-
-
-@dataclass
-class _CommandPatch:
-    """Mutable final desired fields for one coalescing window."""
-
-    power: bool | None = None
-    mode: HvacMode | None = None
-    target_temperature: int | float | None = None
-
-    def merge(
-        self,
-        *,
-        power: bool | None,
-        mode: HvacMode | None,
-        target_temperature: int | float | None,
-    ) -> None:
-        """Apply later intent, allowing an off command to supersede active fields."""
-
-        if power is False:
-            self.power = False
-            self.mode = None
-            self.target_temperature = None
-            return
-        if power is not None:
-            self.power = power
-        if mode is not None or target_temperature is not None:
-            self.power = True
-        if mode is not None:
-            self.mode = mode
-        if target_temperature is not None:
-            self.target_temperature = target_temperature
 
 
 class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
@@ -75,13 +43,13 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
         self.client = client or PapagzClient(address=address, hass=hass)
         self._command_coalesce_delay = command_coalesce_delay
         self._beep_on_command = beep_on_command
-        self._pending_patch = _CommandPatch()
+        self._pending_intent = CommandIntent()
         self._pending_command_waiters: list[asyncio.Future[None]] = []
         self._command_patch_lock = asyncio.Lock()
         self._command_flush_task: asyncio.Task[None] | None = None
         self._transaction_lock = asyncio.Lock()
         self._consecutive_transaction_failures = 0
-        self._pending_confirmation: _CommandPatch | None = None
+        self._pending_confirmation: CommandIntent | None = None
         self._latest_confirmed_snapshot: AirConditionerSnapshot | None = None
 
     @property
@@ -109,17 +77,6 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
         else:
             self.update_interval = interval
 
-    @staticmethod
-    def _patch_matches(patch: _CommandPatch, state: Any) -> bool:
-        return (
-            (patch.power is None or state.power is patch.power)
-            and (patch.mode is None or state.mode == patch.mode)
-            and (
-                patch.target_temperature is None
-                or state.target_temperature == float(patch.target_temperature)
-            )
-        )
-
     def _record_transaction_success(
         self, snapshot: AirConditionerSnapshot
     ) -> None:
@@ -129,7 +86,7 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
         self._set_poll_interval_from_state(snapshot.state)
         if (
             self._pending_confirmation is not None
-            and self._patch_matches(self._pending_confirmation, snapshot.state)
+            and self._pending_confirmation.matches(snapshot.state)
         ):
             _LOGGER.info(
                 "PAPAGZ %s reconciled an unconfirmed command from a later matching poll",
@@ -143,22 +100,16 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
                 previous_failures,
             )
 
-    async def async_write_command(
-        self,
-        *,
-        power: bool | None = None,
-        mode: HvacMode | None = None,
-        target_temperature: int | float | None = None,
-    ) -> None:
+    async def async_write_command(self, intent: CommandIntent) -> None:
         """Merge this intent for 250 ms, then wait for one confirmed transaction."""
 
         loop = asyncio.get_running_loop()
         waiter: asyncio.Future[None] = loop.create_future()
         async with self._command_patch_lock:
-            self._pending_patch.merge(
-                power=power,
-                mode=mode,
-                target_temperature=target_temperature,
+            self._pending_intent = self._pending_intent.merged(
+                power=intent.power,
+                mode=intent.mode,
+                target_temperature=intent.target_temperature,
             )
             self._pending_command_waiters.append(waiter)
             if self._command_flush_task is None:
@@ -174,19 +125,29 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
         try:
             await asyncio.sleep(self._command_coalesce_delay)
             async with self._command_patch_lock:
-                patch = self._pending_patch
+                patch = self._pending_intent
                 waiters = self._pending_command_waiters
-                self._pending_patch = _CommandPatch()
+                self._pending_intent = CommandIntent()
                 self._pending_command_waiters = []
                 self._command_flush_task = None
 
             try:
                 async with self._transaction_lock:
+                    confirmed_snapshot = self._latest_confirmed_snapshot or self.data
+                    if (
+                        patch.target_temperature is not None
+                        and (patch.mode or confirmed_snapshot.state.mode)
+                        == HvacMode.FAN_ONLY
+                    ):
+                        raise CommandValidationError(
+                            "target temperature is not available in fan-only mode"
+                        )
                     try:
                         frame = encode_command(
-                            power=patch.power,
-                            mode=patch.mode,
-                            target_temperature=patch.target_temperature,
+                            patch,
+                            confirmed_target_temperature=(
+                                confirmed_snapshot.state.target_temperature
+                            ),
                             beep=(
                                 self._beep_on_command()
                                 if callable(self._beep_on_command)
@@ -200,26 +161,19 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
                         if patch.target_temperature is not None
                         else None
                     )
-                    confirmed_snapshot = self._latest_confirmed_snapshot or self.data
-                    if (
-                        patch.target_temperature is not None
-                        and (patch.mode or confirmed_snapshot.state.mode)
-                        == HvacMode.FAN_ONLY
-                    ):
-                        raise CommandValidationError(
-                            "target temperature is not available in fan-only mode"
-                        )
                     try:
                         state = await self.client.async_write_command(
                             frame,
-                            expected_power=patch.power,
-                            expected_mode=patch.mode,
-                            expected_temperature=expected_temperature,
+                            expected=CommandIntent(
+                                power=patch.power,
+                                mode=patch.mode,
+                                target_temperature=expected_temperature,
+                            ),
                         )
                     except Exception as exc:
                         self._record_transaction_failure()
                         if isinstance(exc, PapagzClientError) and exc.write_attempted:
-                            self._pending_confirmation = _CommandPatch(
+                            self._pending_confirmation = CommandIntent(
                                 power=patch.power,
                                 mode=patch.mode,
                                 target_temperature=patch.target_temperature,

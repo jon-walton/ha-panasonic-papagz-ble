@@ -64,9 +64,9 @@ The live workflow is intentionally human-only and is not invoked by tests, deplo
    papagz-probe
    ```
 
-   No write occurs without `--write-temperature`.
+   No write occurs unless either `--write-temperature` or the guarded restoration-only `--write-power` is supplied with every confirmation.
 
-2. Record the printed `identity.dev_id`, `confirmed_state.target_temperature`, selected transport address, and the value shown on the physical display. Do not proceed if those observations are not attributable to the intended unit.
+2. Record the printed `identity.dev_id`, `confirmed_state.power`, `confirmed_state.target_temperature`, selected transport address, and the value shown on the physical display. Do not proceed if those observations are not attributable to the intended unit. The probe deliberately rejects live writes for a capability set that declares fractional temperature steps.
 
 3. If a single temperature test is deliberately authorized, invoke a new process with all guards:
 
@@ -76,13 +76,14 @@ The live workflow is intentionally human-only and is not invoked by tests, deplo
      --allow-live-write \
      --write-temperature 21 \
      --confirm-target 'exact-DevID-from-read' \
-     --confirm-original-temperature 19
+     --confirm-original-temperature 19 \
+     --confirm-original-power on
    ```
 
-   The command first performs a read-only inspection, prints a checkpoint containing the original setpoint and a restoration command, reconnects, and rechecks the exact DevID and original setpoint before making one write. A changed DevID or original setpoint aborts before `0xB006` is written. The write has no automatic retry or replay.
+   The command first performs a read-only inspection, prints a checkpoint containing the original setpoint, original power state, and exact restoration behavior, reconnects, and rechecks the exact DevID plus the complete original power/temperature state before making one write. A changed identity or state aborts before `0xB006` is written. The write has no automatic retry or replay.
 
 4. Wait for the command's matching `0xA1` output, then compare the raw confirmed target with the physical display. This is a mandatory stop point. If the display and readback disagree, stop for diagnosis and make no further writes. Do not turn the disagreement into an unattended restore loop.
 
-5. If the observations agree and the test is complete, explicitly run the restoration command printed by the checkpoint after updating any changed transport address if necessary. That restoration is a separate human-invoked, guarded write; the user re-confirms the currently observed original setpoint. Do not run it automatically from a shell trap, test, timer, or deployment script.
+5. If the observations agree and the test is complete, explicitly run every restoration command printed by the checkpoint, in order, after updating any changed transport address if necessary. For a unit that started ON, one command restores the setpoint. For a unit that started OFF, the exact plan uses two guarded writes: first restore the setpoint while the tested unit is ON, then run the printed `--write-power off` command to restore OFF. Each command is a separate human-invoked transaction with exact target, current setpoint, and current power confirmations. Do not run any restoration command automatically from a shell trap, test, timer, or deployment script.
 
-The probe is expected to leave the tested setpoint at the user-confirmed value only when the restoration command is manually invoked and confirmed. The command output preserves both the original value and inverse command for that decision.
+The output records the final intended power and temperature explicitly. The probe is reversible only when the human completes the recorded plan and each readback matches; stopping after the first step of an originally-OFF plan leaves the unit ON and is not an exact restoration.
