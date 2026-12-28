@@ -269,7 +269,11 @@ from custom_components.panasonic_papagz_ble.config_flow import (  # noqa: E402
     PAPAGZConfigFlow,
     PAPAGZOptionsFlow,
 )
-from custom_components.panasonic_papagz_ble.coordinator import PAPAGZCoordinator  # noqa: E402
+from custom_components.panasonic_papagz_ble.coordinator import (  # noqa: E402
+    CommandConfirmation,
+    CommandConfirmationStatus,
+    PAPAGZCoordinator,
+)
 from custom_components.panasonic_papagz_ble.diagnostics import (  # noqa: E402
     async_get_config_entry_diagnostics,
 )
@@ -284,7 +288,14 @@ from custom_components.panasonic_papagz_ble.sensor import (  # noqa: E402
     PAPAGZHumiditySensor,
     async_setup_entry as async_setup_diagnostic_sensors,
 )
-from custom_components.panasonic_papagz_ble.protocol import Identity  # noqa: E402
+from custom_components.panasonic_papagz_ble.protocol import (  # noqa: E402
+    CommandIntent,
+    FanMode,
+    HvacMode,
+    Identity,
+    PresetMode,
+    VanePosition,
+)
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError  # noqa: E402
 B1 = bytes.fromhex(
     "b12c017b22446576494422203a20224238313244414641343443435f"
@@ -702,7 +713,7 @@ class ProtocolDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
         transports = iter(
             (
                 DiscoveryGatt((B1, A1_OFF)),
-                ControlGatt(initial_state=A1_OFF, confirmations=(A1,)),
+                ControlGatt(initial_state=A1_OFF, confirmations=(with_humidity(A1, 37),)),
             )
         )
         coordinator = PAPAGZCoordinator(
@@ -737,6 +748,7 @@ class ProtocolDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(protocol["parsed_confirmed_state"]["mode"], "heat")
         self.assertTrue(protocol["parsed_confirmed_state"]["power"])
+        self.assertEqual(protocol["parsed_confirmed_state"]["humidity"], 37)
         self.assertEqual(protocol["known_epcs"]["8000"], "30")
         self.assertEqual(protocol["known_epcs"]["F201"], "2000")
         self.assertEqual(protocol["unknown_epcs"], {})
@@ -752,6 +764,71 @@ class ProtocolDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("do-not-export-this", serialized)
         self.assertNotIn("B812DAFA44CC", serialized)
         self.assertNotIn("address-one", serialized)
+
+    async def test_command_diagnostics_include_every_intent_field(self) -> None:
+        transport = ControlGatt(initial_state=A1, confirmations=(A1,))
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(transport),
+                indication_timeout=0.01,
+            ),
+        )
+        await coordinator.async_refresh()
+
+        await coordinator.async_write_command(
+            CommandIntent(
+                power=True,
+                mode=HvacMode.HEAT,
+                target_temperature=19,
+                fan=FanMode.AUTO,
+                vertical_vane=VanePosition.POS_1,
+                horizontal_vane=VanePosition.CENTER,
+                preset=PresetMode.NONE,
+                nanoe=True,
+                alone_nanoe=False,
+                illumination=False,
+                aux_heat=True,
+            )
+        )
+
+        self.assertEqual(
+            transport.writes[0][1],
+            bytes.fromhex(
+                "a0390e"
+                "6f0101006e0101006d010100b3000113a0000141"
+                "f40101410d01014380000130b0000143f201022000"
+                "c4010100c10101006c010101d0000141"
+            ),
+        )
+        confirmation = coordinator.last_command_confirmation
+        self.assertIsInstance(confirmation, CommandConfirmation)
+        self.assertIs(confirmation.status, CommandConfirmationStatus.CONFIRMED)
+        with self.assertRaises(AttributeError):
+            confirmation.status = CommandConfirmationStatus.FAILED
+        self.assertEqual(
+            confirmation.as_diagnostics(),
+            {
+                "status": "confirmed",
+                "write_attempted": True,
+                "expected": {
+                    "power": True,
+                    "mode": "heat",
+                    "target_temperature": 19,
+                    "fan": "auto",
+                    "vertical_vane": "pos_1",
+                    "horizontal_vane": "center",
+                    "preset": "none",
+                    "nanoe": True,
+                    "alone_nanoe": False,
+                    "illumination": False,
+                    "aux_heat": True,
+                },
+            },
+        )
 
     async def test_diagnostics_track_unconfirmed_then_later_poll_confirmation(self) -> None:
         transports = iter(
@@ -1252,7 +1329,9 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
         await coordinator.async_refresh()
 
         self.assertFalse(PAPAGZNanoeSwitch(coordinator).is_on)
-        self.assertTrue(PAPAGZAuxHeatSwitch(coordinator).available)
+        aux_heat = PAPAGZAuxHeatSwitch(coordinator)
+        self.assertFalse(aux_heat.available)
+        self.assertFalse(aux_heat.is_on)
 
     async def test_aux_heat_rejects_coalesced_non_heat_mode_before_write(self) -> None:
         from custom_components.panasonic_papagz_ble.switch import PAPAGZAuxHeatSwitch
@@ -1537,8 +1616,9 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
         await coordinator.async_refresh()
         entity = PAPAGZClimate(coordinator)
 
-        self.assertEqual(entity.fan_modes, ["auto", "low", "medium", "high"])
+        self.assertEqual(entity.fan_modes, [])
         self.assertEqual(entity.swing_horizontal_modes, [])
+        self.assertFalse(entity.supported_features & ClimateEntityFeature.FAN_MODE)
         self.assertFalse(
             entity.supported_features & ClimateEntityFeature.SWING_HORIZONTAL_MODE
         )
@@ -1804,6 +1884,40 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaisesRegex(ServiceValidationError, message):
                     await PAPAGZClimate(coordinator).async_set_preset_mode(preset)
 
+                self.assertEqual(transport.writes, [])
+
+    async def test_boost_is_exposed_and_writable_only_for_its_capability_mode(self) -> None:
+        cool = A1.replace(bytes.fromhex("b0000143"), bytes.fromhex("b0000142"))
+        cases = (
+            (b"0,83,132,46,0,0", cool, True),
+            (b"0,83,132,46,0,0", A1, False),
+            (b"0,83,68,46,0,0", cool, False),
+            (b"0,83,68,46,0,0", A1, True),
+        )
+        for capability_payload, initial, supported in cases:
+            with self.subTest(capability_payload=capability_payload, supported=supported):
+                transport = ControlGatt(
+                    initial_state=initial,
+                    confirmations=(),
+                    capability_payload=capability_payload,
+                )
+                coordinator = PAPAGZCoordinator(
+                    None,
+                    "address-one",
+                    client=PapagzClient(
+                        address="address-one",
+                        ble_device=object(),
+                        connector=lambda *_args, **_kwargs: _resolved(transport),
+                        indication_timeout=0.01,
+                    ),
+                )
+                await coordinator.async_refresh()
+                entity = PAPAGZClimate(coordinator)
+
+                self.assertEqual("boost" in entity.preset_modes, supported)
+                if not supported:
+                    with self.assertRaisesRegex(ServiceValidationError, "unsupported preset"):
+                        await entity.async_set_preset_mode("boost")
                 self.assertEqual(transport.writes, [])
 
     async def test_unsupported_preset_is_not_exposed_or_writable(self) -> None:
