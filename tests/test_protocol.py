@@ -253,6 +253,49 @@ class ConfirmedStateTests(unittest.TestCase):
         self.assertEqual(state.target_temperature, 20.0)
         self.assertEqual(state.vertical_vane, VanePosition.POS_5)
 
+    def test_with_retained_optional_state_preserves_omitted_epcs_without_synthesizing_raw(
+        self,
+    ) -> None:
+        base_payload = bytes.fromhex(
+            "8000013084000a2a00000b01004831310188000141a0000141b0000143"
+            "b30001130d0101431201030000006b0101006c0101016d0101006e010100"
+            "6f0101017a0101377f011443532d3234000053e42e0000000a000000000000c0010100"
+            "c1010100c4010100c80103000168c90103000168f201022000f4010141"
+        )
+        full_frame = b"\xa1" + bytes((len(base_payload), 22)) + base_payload
+        previous = decode_confirmed_state(full_frame)
+
+        minimal_payload = bytes.fromhex(
+            "80000130a0000141b0000143b30001150d010143f4010141"
+        )
+        partial_frame = b"\xa1" + bytes((len(minimal_payload), 6)) + minimal_payload
+        retained = decode_confirmed_state(partial_frame).with_retained_optional_state(
+            previous
+        )
+
+        self.assertTrue(retained.aux_heat)
+        self.assertTrue(retained.illumination)
+        self.assertTrue(retained.fault_active)
+        self.assertEqual(retained.error_code, "H11")
+        self.assertEqual(retained.run_forbidden, 1)
+        self.assertEqual(retained.humidity, 55)
+        self.assertTrue(retained.boost)
+        self.assertFalse(retained.sleep)
+        self.assertFalse(retained.moist_cool)
+        self.assertTrue(retained.nanoe)
+        self.assertFalse(retained.alone_nanoe)
+        self.assertEqual(set(retained.properties), {0x8000, 0xA000, 0xB000, 0xB300, 0x0D01, 0xF401})
+        self.assertEqual(retained.unknown_properties, {})
+
+        unavailable_humidity_payload = minimal_payload + bytes.fromhex("7a0101ff")
+        unavailable_humidity_frame = (
+            b"\xa1" + bytes((len(unavailable_humidity_payload), 7)) + unavailable_humidity_payload
+        )
+        retained_unavailable = decode_confirmed_state(
+            unavailable_humidity_frame
+        ).with_retained_optional_state(previous)
+        self.assertIsNone(retained_unavailable.humidity)
+
 
 class CommandEncodingTests(unittest.TestCase):
     def test_encodes_exact_compound_heat_temperature_frame_with_beep(self) -> None:
@@ -674,6 +717,98 @@ class CommandPlanningTests(unittest.TestCase):
         )
         self.assertEqual(planned_sleep_lit.expected.illumination, True)
         self.assertIn(bytes.fromhex("c1010100"), planned_sleep_lit.frame)
+
+    def test_matches_allows_omitted_optional_epcs_while_rejecting_present_mismatch(
+        self,
+    ) -> None:
+        base_payload = bytes.fromhex(
+            "80000130a0000141b0000143b30001150d010143f4010141"
+        )
+        omitted_state = decode_confirmed_state(
+            b"\xa1" + bytes((len(base_payload), 6)) + base_payload
+        )
+        expected = CommandIntent(
+            power=True,
+            mode=HvacMode.HEAT,
+            target_temperature=21,
+            aux_heat=True,
+            illumination=True,
+        )
+
+        self.assertFalse(expected.matches(omitted_state))
+        self.assertTrue(
+            expected.matches(
+                omitted_state, allow_omitted_epcs=frozenset({0x6C01, 0xC101})
+            )
+        )
+
+        mismatch_payload = base_payload + bytes.fromhex("6c010100")
+        mismatch_state = decode_confirmed_state(
+            b"\xa1" + bytes((len(mismatch_payload), 7)) + mismatch_payload
+        )
+        self.assertFalse(
+            expected.matches(
+                mismatch_state, allow_omitted_epcs=frozenset({0x6C01, 0xC101})
+            )
+        )
+
+    def test_plan_command_declares_readback_epcs_only_for_explicit_6c01_or_c101_writes(
+        self,
+    ) -> None:
+        caps = decode_capabilities("0,83,228,46,0,0")
+        on_heat = self._golden_state(power=True, mode=HvacMode.HEAT)
+        on_cool = self._golden_state(power=True, mode=HvacMode.COOL)
+
+        # Normal Heat temperature / fan / vane / nanoeX / mode / power do not target 0x6C01/0xC101
+        for intent in (
+            CommandIntent(target_temperature=21),
+            CommandIntent(fan=FanMode.HIGH),
+            CommandIntent(vertical_vane=VanePosition.AUTO),
+            CommandIntent(nanoe=False),
+            CommandIntent(power=False),
+        ):
+            planned = plan_command(intent, confirmed_state=on_heat, capabilities=caps)
+            self.assertEqual(planned.readback_epcs, frozenset())
+
+        # Explicit 0x6C01 / 0xC101 modifiers
+        self.assertEqual(
+            plan_command(
+                CommandIntent(aux_heat=True), confirmed_state=on_heat, capabilities=caps
+            ).readback_epcs,
+            frozenset({0x6C01}),
+        )
+        self.assertEqual(
+            plan_command(
+                CommandIntent(illumination=False),
+                confirmed_state=on_heat,
+                capabilities=caps,
+            ).readback_epcs,
+            frozenset({0xC101}),
+        )
+        self.assertEqual(
+            plan_command(
+                CommandIntent(preset=PresetMode.SLEEP),
+                confirmed_state=on_cool,
+                capabilities=caps,
+            ).readback_epcs,
+            frozenset({0xC101}),
+        )
+        self.assertEqual(
+            plan_command(
+                CommandIntent(preset=PresetMode.BOOST),
+                confirmed_state=on_heat,
+                capabilities=caps,
+            ).readback_epcs,
+            frozenset({0x6C01}),
+        )
+        self.assertEqual(
+            plan_command(
+                CommandIntent(preset=PresetMode.MOIST_COOL),
+                confirmed_state=on_cool,
+                capabilities=caps,
+            ).readback_epcs,
+            frozenset({0x6C01}),
+        )
 
 
 if __name__ == "__main__":

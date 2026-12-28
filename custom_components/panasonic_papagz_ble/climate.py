@@ -140,11 +140,15 @@ class PAPAGZClimate(PAPAGZCoordinatorEntity, ClimateEntity):
 
     @property
     def preset_mode(self) -> str | None:
-        """Return the latest confirmed comfort preset by stable priority."""
+        """Return the latest confirmed comfort preset clamped to active preset_modes."""
 
         if self.coordinator.data is None:
             return None
-        return self.coordinator.data.state.preset_mode.value
+        preset = self.coordinator.data.state.preset_mode.value
+        active_modes = self.preset_modes
+        if preset in active_modes:
+            return preset
+        return PresetMode.NONE.value if PresetMode.NONE.value in active_modes else None
 
     @property
     def preset_modes(self) -> list[str]:

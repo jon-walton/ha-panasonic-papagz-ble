@@ -446,6 +446,9 @@ def with_humidity(frame: bytes, raw: int) -> bytes:
     return bytes((0xA1, len(payload), frame[2] + 1)) + payload
 
 
+POST_WRITE_OMITTED_EPCS = (0x1201, 0x6B01, 0x6C01, 0x7F01, 0xC101)
+
+
 def without_epc(frame: bytes, epc: int) -> bytes:
     payload = frame[3:]
     offset = 0
@@ -457,6 +460,27 @@ def without_epc(frame: bytes, epc: int) -> bytes:
             return bytes((0xA1, len(payload), frame[2] - 1)) + payload
         offset = end
     raise AssertionError(f"EPC 0x{epc:04X} not found")
+
+
+def to_16_prop_a1(frame: bytes) -> bytes:
+    """Strip the five EPCs omitted by hardware in post-write 0xA1 frames."""
+
+    if len(frame) < 3 or frame[0] != 0xA1 or frame[1] + 3 != len(frame):
+        return frame
+    result = frame
+    for epc in POST_WRITE_OMITTED_EPCS:
+        payload = result[3:]
+        offset = 0
+        while offset < len(payload):
+            value_length = payload[offset + 2]
+            end = offset + 3 + value_length
+            if offset + 3 > len(payload) or end > len(payload):
+                return frame
+            if int.from_bytes(payload[offset : offset + 2], "big") == epc:
+                result = without_epc(result, epc)
+                break
+            offset = end
+    return result
 
 
 def b1_for(dev_id: str) -> bytes:
@@ -507,12 +531,21 @@ class ControlGatt:
         b1: bytes = B1,
         write_error: Exception | None = None,
         capability_payload: bytes = b"0,83,228,46,0,0",
+        confirmation_delay: float = 0.0,
+        realistic_16_prop: bool = True,
     ) -> None:
         self.initial_state = initial_state
-        self.confirmations = confirmations
+        self._current_state = initial_state
+        self.full_confirmations = confirmations
+        self.confirmations = (
+            tuple(to_16_prop_a1(frame) for frame in confirmations)
+            if realistic_16_prop
+            else confirmations
+        )
         self.b1 = b1
         self.write_error = write_error
         self.capability_payload = capability_payload
+        self.confirmation_delay = confirmation_delay
         self.callback = None
         self.writes: list[tuple[str, bytes, bool | None]] = []
 
@@ -522,14 +555,26 @@ class ControlGatt:
     async def read_gatt_char(self, _uuid) -> bytes:
         assert self.callback is not None
         self.callback(None, bytearray(self.b1))
-        self.callback(None, bytearray(self.initial_state))
+        self.callback(None, bytearray(self._current_state))
         return self.capability_payload
 
     async def write_gatt_char(self, uuid: str, data: bytes, *, response: bool | None = None) -> None:
         self.writes.append((uuid, bytes(data), response))
         if self.write_error is not None:
             raise self.write_error
+        if self.full_confirmations and self.full_confirmations[-1][:1] == b"\xa1":
+            self._current_state = self.full_confirmations[-1]
         assert self.callback is not None
+        if self.confirmation_delay > 0:
+            loop = asyncio.get_running_loop()
+            for frame in self.confirmations:
+                loop.call_later(
+                    self.confirmation_delay,
+                    self.callback,
+                    None,
+                    bytearray(frame),
+                )
+            return
         for frame in self.confirmations:
             self.callback(None, bytearray(frame))
 
@@ -1831,6 +1876,92 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(aux_heat.available)
         self.assertFalse(aux_heat.is_on)
 
+    async def test_nanoex_returns_false_when_power_off_and_f201_omitted(self) -> None:
+        from custom_components.panasonic_papagz_ble.switch import PAPAGZNanoeSwitch
+
+        transport = DiscoveryGatt((B1, without_epc(A1_OFF, 0xF201)))
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(transport),
+                indication_timeout=0.01,
+            ),
+        )
+        await coordinator.async_refresh()
+
+        nanoex_switch = PAPAGZNanoeSwitch(coordinator)
+        self.assertIs(nanoex_switch.is_on, False)
+
+    async def test_16_prop_post_write_retains_switches_and_verifies_explicit_writes_with_delayed_indication(
+        self,
+    ) -> None:
+        from custom_components.panasonic_papagz_ble.switch import (
+            PAPAGZAuxHeatSwitch,
+            PAPAGZIlluminationSwitch,
+        )
+
+        initial_with_humidity = with_humidity(A1, 48)
+        heat_21_full = initial_with_humidity.replace(
+            bytes.fromhex("b3000113"), bytes.fromhex("b3000115")
+        )
+        illum_off_full = heat_21_full.replace(
+            bytes.fromhex("c1010100"), bytes.fromhex("c1010101")
+        )
+        transport = ControlGatt(
+            initial_state=initial_with_humidity,
+            confirmations=(heat_21_full,),
+            confirmation_delay=0.01,
+        )
+        connector_calls = 0
+
+        def connector(*_args, **_kwargs):
+            nonlocal connector_calls
+            connector_calls += 1
+            return _resolved(transport)
+
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=connector,
+                indication_timeout=0.1,
+            ),
+            command_coalesce_delay=0.0,
+        )
+        await coordinator.async_refresh()
+        connector_calls = 0
+
+        climate = PAPAGZClimate(coordinator)
+        aux_heat = PAPAGZAuxHeatSwitch(coordinator)
+        illumination = PAPAGZIlluminationSwitch(coordinator)
+
+        # 1. Heat temperature change confirms immediately on 16-prop delayed A1 (1 connection)
+        await climate.async_set_temperature(temperature=21)
+        self.assertEqual(connector_calls, 1)
+        self.assertEqual(climate.native_target_temperature, 21.0)
+        self.assertIs(aux_heat.is_on, True)
+        self.assertIs(illumination.is_on, True)
+        self.assertEqual(coordinator.data.state.humidity, 48)
+        self.assertNotIn(0x6C01, coordinator.data.state.properties)
+        self.assertNotIn(0xC101, coordinator.data.state.properties)
+
+        # 2. Explicit illumination write verifies via single fresh-connection 0xB008 without replay
+        transport.full_confirmations = (illum_off_full,)
+        transport.confirmations = (to_16_prop_a1(illum_off_full),)
+        connector_calls = 0
+        writes_before = len(transport.writes)
+
+        await illumination.async_turn_off()
+        self.assertEqual(connector_calls, 2)
+        self.assertEqual(len(transport.writes), writes_before + 1)
+        self.assertIs(illumination.is_on, False)
+        self.assertIs(aux_heat.is_on, True)
+
     async def test_aux_heat_rejects_coalesced_non_heat_mode_before_write(self) -> None:
         from custom_components.panasonic_papagz_ble.switch import PAPAGZAuxHeatSwitch
 
@@ -2046,6 +2177,26 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(entity.preset_mode, "none")
         self.assertTrue(entity.supported_features & ClimateEntityFeature.PRESET_MODE)
 
+    async def test_climate_preset_mode_is_clamped_to_active_preset_modes(self) -> None:
+        fan_with_stale_boost = A1.replace(
+            bytes.fromhex("b0000143"), bytes.fromhex("b0000145")
+        ).replace(bytes.fromhex("6f010100"), bytes.fromhex("6f010101"))
+        transport = DiscoveryGatt((B1, fan_with_stale_boost))
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(transport),
+                indication_timeout=0.01,
+            ),
+        )
+        await coordinator.async_refresh()
+
+        entity = PAPAGZClimate(coordinator)
+        self.assertEqual(entity.preset_modes, ["none", "sleep", "moist_cool"])
+        self.assertEqual(entity.preset_mode, "none")
     async def test_missing_preset_epc_retains_last_confirmed_bit_without_raw_merge(self) -> None:
         sleep = A1.replace(bytes.fromhex("6d010100"), bytes.fromhex("6d010101"))
         omitted_sleep = without_epc(sleep, 0x6D01)
@@ -2663,6 +2814,7 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
                                 bytes.fromhex("80000131"),
                             ),
                             confirmations=confirmations,
+                            realistic_16_prop=not unconfirmed,
                         )
                         coordinator = PAPAGZCoordinator(
                             None,
