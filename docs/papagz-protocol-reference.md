@@ -113,13 +113,22 @@ A0 | TLV payload length | property count | TLV...
 | --- | --- |
 | Power on, buzzer | `a0080280000130d0000141` |
 | Power off, buzzer | `a0080280000131d0000141` |
-| Heat 21 °C, power on, buzzer | `a01405b300011580000130b0000143c4010100d0000141` |
-| Heat 21 °C, power on, no buzzer | `a01004b300011580000130b0000143c4010100` |
+| Heat 21 °C, Auxiliary Heat confirmed off, buzzer | `a01806b300011580000130b00001436c010100c4010100d0000141` |
+| Heat 21 °C, Auxiliary Heat confirmed on, buzzer | `a01806b300011580000130b00001436c010101c4010100d0000141` |
+| Heat 21 °C, Auxiliary Heat confirmed off, no buzzer | `a01405b300011580000130b00001436c010100c4010100` |
+| Heat 21 °C, Auxiliary Heat confirmed on, no buzzer | `a01405b300011580000130b00001436c010101c4010100` |
+| Power on into confirmed Heat, Auxiliary Heat off, buzzer | `a00c03800001306c010100d0000141` |
+| Power on into confirmed Heat, Auxiliary Heat on, buzzer | `a00c03800001306c010101d0000141` |
 | Cool mode-only from confirmed 19 °C, power on, no buzzer | `a01004b300011380000130b0000142c4010100` |
-| Fan mode, power on, nanoeX explicitly off, buzzer | `a0150580000130b0000145f201020000c4010100d0000141` |
+| Fan mode, power on, nanoeX confirmed off, buzzer | `a0150580000130b0000145f201020000c4010100d0000141` |
+| Fan mode, power on, nanoeX confirmed on, buzzer | `a0150580000130b0000145f201022000c4010100d0000141` |
+| Fan mode, power on, nanoeX confirmed off, no buzzer | `a0110480000130b0000145f201020000c4010100` |
+| Fan mode, power on, nanoeX confirmed on, no buzzer | `a0110480000130b0000145f201022000c4010100` |
 | Temperature-only 21 °C, power on, buzzer | `a00c03b300011580000130d0000141` |
 
-Mode and temperature encode as a compound frame. A mode-only command for a temperature-capable mode includes the confirmed `WARN_SET`, `RUN_STATUS = ON`, the requested `RUN_MODE`, and `ALONE_NANOE = 00`. Ordinary Fan-only omits `WARN_SET` and explicitly includes `NANOE = 0000` before `ALONE_NANOE = 00`. Production evidence showed Heat to Fan succeeds with nanoeX already off, while omitting `F201` from the same transition with nanoeX on caused Fan + nanoeX to read back as `ALONE_NANOE = 01`; the explicit compound clears that coupling without implying standalone Fan operation. The optional buzzer suffix is appended last. Temperature commands in the initial protocol layer accept whole degrees 16 through 30; discovery rejects units that declare a fractional step because fractional writes are not enabled in the first release.
+Mode and temperature encode as a compound frame. A mode-only command for a temperature-capable mode includes the confirmed `WARN_SET`, `RUN_STATUS = ON`, the requested `RUN_MODE`, and `ALONE_NANOE = 00`. Entering Heat additionally carries `AUXILIARY_HEAT = 00` or `01` from the prior confirmed latch because omission can turn it on; the same explicit carry-forward is required when powering on into the previously confirmed Heat mode. Ordinary Fan omits `WARN_SET` and explicitly carries the confirmed `NANOE` value (`0000` or `2000`) before `ALONE_NANOE = 00`. Live readback evidence showed that omitting `F201` during Heat to Fan can produce `ALONE_NANOE = 01` when nanoeX is on, while `F201 = 2000` with `C401 = 00` produces ordinary Fan with nanoeX still active. The nanoeX switch remains valid in ordinary Fan and sends the normal `RUN_STATUS`/`RUN_MODE`/`F201`/`C401=00` compound. The optional buzzer suffix is appended last. Temperature commands in the initial protocol layer accept whole degrees 16 through 30; discovery rejects units that declare a fractional step because fractional writes are not enabled in the first release.
+
+A command whose full pre-write `A1` already exactly matches the requested state may be accepted if the firmware emits no post-write `A1`; no write is replayed. A mismatching or malformed post-write state remains unconfirmed. Later full polling can reconcile a pending result, and an unconfirmed command itself no longer counts toward radio availability failures because the successful GATT connection proves the transport path was available. Availability is still failed after three actual read/GATT/transport failures.
 
 `ERRORCODE` (`8400`) stores the error category and digits as ASCII bytes: for example, prefix `48` with digits `31 31` decodes to `H11`, while `46 39 39` decodes to `F99` (not the doubled hexadecimal text `H3131` or `F3939`).
 

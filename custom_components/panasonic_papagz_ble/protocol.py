@@ -820,7 +820,9 @@ def encode_command(
     confirmed_power: bool | None = None,
     confirmed_mode: HvacMode | None = None,
     confirmed_target_temperature: int | float | None = None,
+    confirmed_nanoe: bool | None = None,
     confirmed_alone_nanoe: bool | None = None,
+    confirmed_aux_heat: bool | None = None,
     beep: bool = False,
 ) -> bytes:
     """Encode one cohesive intent as a complete ``0xA0`` command frame.
@@ -960,15 +962,6 @@ def encode_command(
         if confirmed_mode is None or confirmed_power is None:
             raise ProtocolError("nanoeX requires confirmed air-conditioner state")
         standalone = bool(confirmed_alone_nanoe)
-        if (
-            intent.nanoe
-            and confirmed_power
-            and confirmed_mode == HvacMode.FAN_ONLY
-            and not standalone
-        ):
-            raise ProtocolError(
-                "nanoeX activation is not supported in ordinary fan-only operation"
-            )
         if standalone or not confirmed_power:
             if not intent.nanoe and not standalone:
                 raise ProtocolError("nanoeX is already inactive while powered off")
@@ -1057,8 +1050,39 @@ def encode_command(
         if parsed_mode is not None:
             properties.append(_tlv(0xB000, bytes((_HVAC_MODE_BYTES[parsed_mode],))))
             if parsed_mode == HvacMode.FAN_ONLY:
-                properties.append(_tlv(0xF201, b"\x00\x00"))
+                if confirmed_nanoe is None:
+                    raise ProtocolError(
+                        "ordinary Fan requires confirmed nanoeX state"
+                    )
+                properties.append(
+                    _tlv(0xF201, b"\x20\x00" if confirmed_nanoe else b"\x00\x00")
+                )
+            elif parsed_mode == HvacMode.HEAT:
+                if confirmed_aux_heat is None:
+                    raise ProtocolError(
+                        "Heat mode requires confirmed Auxiliary Heat state"
+                    )
+                properties.append(
+                    _tlv(0x6C01, b"\x01" if confirmed_aux_heat else b"\x00")
+                )
             properties.append(_tlv(0xC401, b"\x00"))
+
+        if (
+            intent.power is True
+            and parsed_mode is None
+            and parsed_preset is None
+            and confirmed_power is False
+            and confirmed_mode == HvacMode.HEAT
+        ):
+            if confirmed_aux_heat is None:
+                raise ProtocolError(
+                    "power-on in Heat mode requires confirmed Auxiliary Heat state"
+                )
+            _set_tlv(
+                properties,
+                0x6C01,
+                b"\x01" if confirmed_aux_heat else b"\x00",
+            )
 
     if parsed_preset is not None and confirmed_alone_nanoe:
         property_epcs = [int.from_bytes(prop[:2], "big") for prop in properties]
@@ -1071,10 +1095,6 @@ def encode_command(
         if confirmed_mode is None:
             raise ProtocolError("nanoeX requires a confirmed HVAC mode")
         command_mode = parsed_mode or preset_mode or confirmed_mode
-        if intent.nanoe and command_mode == HvacMode.FAN_ONLY:
-            raise ProtocolError(
-                "nanoeX activation is not supported in ordinary fan-only operation"
-            )
         property_epcs = [int.from_bytes(prop[:2], "big") for prop in properties]
         if 0x8000 not in property_epcs:
             properties.append(_tlv(0x8000, b"\x30"))
@@ -1087,12 +1107,18 @@ def encode_command(
             0xF201, b"\x20\x00" if intent.nanoe else b"\x00\x00"
         )
         alone_tlv = _tlv(0xC401, b"\x00")
+        if 0xF201 in property_epcs:
+            nanoe_index = property_epcs.index(0xF201)
+            properties[nanoe_index] = nanoe_tlv
         if 0xC401 in property_epcs:
             alone_index = property_epcs.index(0xC401)
             properties[alone_index] = alone_tlv
-            properties.insert(alone_index, nanoe_tlv)
+            if 0xF201 not in property_epcs:
+                properties.insert(alone_index, nanoe_tlv)
         else:
-            properties.extend((nanoe_tlv, alone_tlv))
+            if 0xF201 not in property_epcs:
+                properties.append(nanoe_tlv)
+            properties.append(alone_tlv)
 
     if intent.illumination is not None:
         _set_tlv(

@@ -207,6 +207,31 @@ class PapagzClientTests(unittest.IsolatedAsyncioTestCase):
                     )
                 self.assertEqual(transport.writes, [])
 
+    async def test_idempotent_command_accepts_pre_write_matching_full_state(self) -> None:
+        transport = CommandGattTransport(initial_state=A1, confirmation=())
+        client = PapagzClient(
+            address="route-address",
+            ble_device=object(),
+            connector=lambda *_args, **_kwargs: _resolved(transport),
+            indication_timeout=0.01,
+        )
+
+        state = await client.async_write_command(
+            bytes.fromhex("a0110480000130b0000143f201022000c4010100"),
+            expected=CommandIntent(
+                power=True,
+                mode=HvacMode.HEAT,
+                nanoe=True,
+                alone_nanoe=False,
+            ),
+        )
+
+        self.assertTrue(state.power)
+        self.assertEqual(state.mode, HvacMode.HEAT)
+        self.assertTrue(state.nanoe)
+        self.assertFalse(state.alone_nanoe)
+        self.assertEqual(len(transport.writes), 1)
+
     async def test_command_confirmation_rejects_malformed_and_invalid_a1(self) -> None:
         invalid_required = without_epc(A1, 0x8000).replace(
             bytes.fromhex("b0000143"), bytes.fromhex("b000017f")
