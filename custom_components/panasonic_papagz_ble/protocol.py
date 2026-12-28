@@ -961,9 +961,9 @@ def encode_command(
     if nanoe_only:
         if confirmed_mode is None or confirmed_power is None:
             raise ProtocolError("nanoeX requires confirmed air-conditioner state")
-        standalone = bool(confirmed_alone_nanoe)
-        if standalone or not confirmed_power:
-            if not intent.nanoe and not standalone:
+        standalone = not confirmed_power
+        if standalone:
+            if not intent.nanoe and not confirmed_alone_nanoe:
                 raise ProtocolError("nanoeX is already inactive while powered off")
             properties.extend(
                 (

@@ -302,6 +302,34 @@ class CommandEncodingTests(unittest.TestCase):
                     f"a0110480000130b0000145f20102{nanoe_raw}c4010100",
                 )
 
+    def test_active_fan_marker_does_not_force_standalone_nanoex_off(self) -> None:
+        frame = encode_command(
+            CommandIntent(nanoe=False),
+            confirmed_power=True,
+            confirmed_mode=HvacMode.FAN_ONLY,
+            confirmed_alone_nanoe=True,
+            beep=True,
+        )
+
+        self.assertEqual(
+            frame.hex(),
+            "a0150580000130b0000145f201020000c4010100d0000141",
+        )
+
+    def test_standalone_nanoex_off_requires_confirmed_power_off(self) -> None:
+        frame = encode_command(
+            CommandIntent(nanoe=False),
+            confirmed_power=False,
+            confirmed_mode=HvacMode.FAN_ONLY,
+            confirmed_alone_nanoe=True,
+            beep=True,
+        )
+
+        self.assertEqual(
+            frame.hex(),
+            "a0150580000131b0000145f201022000c4010101d0000141",
+        )
+
     def test_encodes_exact_power_frames_with_beep(self) -> None:
         self.assertEqual(encode_command(CommandIntent(power=True), beep=True).hex(), "a0080280000130d0000141")
         self.assertEqual(encode_command(CommandIntent(power=False), beep=True).hex(), "a0080280000131d0000141")

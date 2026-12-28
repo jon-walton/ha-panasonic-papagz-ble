@@ -1043,28 +1043,54 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
         normal_off = A1.replace(
             bytes.fromhex("f201022000"), bytes.fromhex("f201020000")
         )
-        standalone_on = A1.replace(
+        active_fan_marker_on = A1.replace(
             bytes.fromhex("b0000143"), bytes.fromhex("b0000145")
         ).replace(bytes.fromhex("c4010100"), bytes.fromhex("c4010101"))
-        standalone_off = standalone_on.replace(
+        active_fan_marker_off = active_fan_marker_on.replace(
+            bytes.fromhex("f201022000"), bytes.fromhex("f201020000")
+        ).replace(bytes.fromhex("c4010101"), bytes.fromhex("c4010100"))
+        standalone_off = active_fan_marker_on.replace(
             bytes.fromhex("80000130"), bytes.fromhex("80000131")
         )
         cases = (
-            ("normal_on", normal_off, A1, True),
-            ("normal_off", A1, normal_off, False),
-            ("standalone_on", A1_OFF, standalone_on, True),
-            ("standalone_off", standalone_on, standalone_off, False),
+            (
+                "normal_on",
+                normal_off,
+                A1,
+                True,
+                "80000130b0000143f201022000c4010100",
+            ),
+            (
+                "normal_off",
+                A1,
+                normal_off,
+                False,
+                "80000130b0000143f201020000c4010100",
+            ),
+            (
+                "active_fan_marker_off",
+                active_fan_marker_on,
+                active_fan_marker_off,
+                False,
+                "80000130b0000145f201020000c4010100",
+            ),
+            (
+                "standalone_on",
+                A1_OFF,
+                active_fan_marker_on,
+                True,
+                "80000130b0000145f201022000c4010101",
+            ),
+            (
+                "standalone_off",
+                standalone_off,
+                standalone_off,
+                False,
+                "80000131b0000145f201022000c4010101",
+            ),
         )
-        normal_prefixes = {
-            True: "80000130b0000143f201022000c4010100",
-            False: "80000130b0000143f201020000c4010100",
-        }
-        standalone_prefixes = {
-            True: "80000130b0000145f201022000c4010101",
-            False: "80000131b0000145f201022000c4010101",
-        }
         for beep in (True, False):
-            for name, initial, confirmation, requested in cases:
+            for name, initial, confirmation, requested, prefix in cases:
                 with self.subTest(beep=beep, path=name):
                     transport = ControlGatt(
                         initial_state=initial, confirmations=(confirmation,)
@@ -1088,11 +1114,6 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
                     else:
                         await entity.async_turn_off()
 
-                    prefix = (
-                        standalone_prefixes[requested]
-                        if name.startswith("standalone")
-                        else normal_prefixes[requested]
-                    )
                     body = bytes.fromhex(prefix)
                     if beep:
                         expected = bytes((0xA0, len(body) + 4, 5)) + body + bytes.fromhex(
@@ -2081,7 +2102,7 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
     async def test_sparse_heat_to_fan_confirmation_keeps_climate_available(self) -> None:
         fan_only = A1.replace(
             bytes.fromhex("b0000143"), bytes.fromhex("b0000145")
-        )
+        ).replace(bytes.fromhex("c4010100"), bytes.fromhex("c4010101"))
         sparse_fan_only = without_epc(fan_only, 0x8000)
         transport = ControlGatt(
             initial_state=A1, confirmations=(sparse_fan_only, fan_only)
@@ -2113,7 +2134,7 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
         ).replace(bytes.fromhex("f201022000"), bytes.fromhex("f201020000"))
         ordinary_fan_nanoe_on = ordinary_fan.replace(
             bytes.fromhex("f201020000"), bytes.fromhex("f201022000")
-        )
+        ).replace(bytes.fromhex("c4010100"), bytes.fromhex("c4010101"))
         transport = ControlGatt(
             initial_state=ordinary_fan,
             confirmations=(ordinary_fan_nanoe_on, ordinary_fan),
@@ -2138,6 +2159,8 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
         await entity.async_turn_on()
         self.assertTrue(entity.is_on)
         self.assertTrue(entity.available)
+        self.assertTrue(coordinator.data.state.power)
+        self.assertTrue(coordinator.data.state.alone_nanoe)
 
         await entity.async_turn_off()
         self.assertFalse(entity.is_on)
@@ -2227,69 +2250,87 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
                             HVACMode.OFF if unconfirmed else HVACMode.HEAT,
                         )
 
-    async def test_heat_to_fan_preserves_confirmed_nanoex_as_ordinary_fan(self) -> None:
-        from custom_components.panasonic_papagz_ble.switch import PAPAGZNanoeSwitch
+    async def test_heat_to_fan_nanoex_on_is_one_frame_with_marker_readback(self) -> None:
+        fan_nanoe_on_marker = A1.replace(
+            bytes.fromhex("b0000143"), bytes.fromhex("b0000145")
+        ).replace(bytes.fromhex("c4010100"), bytes.fromhex("c4010101"))
+        transport = ControlGatt(
+            initial_state=A1, confirmations=(fan_nanoe_on_marker,)
+        )
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(transport),
+                indication_timeout=0.01,
+            ),
+        )
+        await coordinator.async_refresh()
 
-        for confirmed_nanoe in (False, True):
-            nanoe_raw = "2000" if confirmed_nanoe else "0000"
-            initial = A1.replace(
-                bytes.fromhex("f201022000"),
-                bytes.fromhex(f"f20102{nanoe_raw}"),
-            )
-            ordinary_fan = initial.replace(
-                bytes.fromhex("b0000143"), bytes.fromhex("b0000145")
-            )
-            expected_frames = {
-                True: (
-                    "a0150580000130b0000145f20102"
-                    f"{nanoe_raw}c4010100d0000141"
-                ),
-                False: (
-                    "a0110480000130b0000145f20102"
-                    f"{nanoe_raw}c4010100"
-                ),
-            }
-            for beep, expected in expected_frames.items():
-                with self.subTest(confirmed_nanoe=confirmed_nanoe, beep=beep):
-                    transport = ControlGatt(
-                        initial_state=initial, confirmations=(ordinary_fan,)
-                    )
-                    coordinator = PAPAGZCoordinator(
-                        None,
-                        "address-one",
-                        client=PapagzClient(
-                            address="address-one",
-                            ble_device=object(),
-                            connector=lambda *_args, **_kwargs: _resolved(transport),
-                            indication_timeout=0.01,
-                        ),
-                        beep_on_command=beep,
-                    )
-                    await coordinator.async_refresh()
-                    climate = PAPAGZClimate(coordinator)
-                    nanoe = PAPAGZNanoeSwitch(coordinator)
+        await PAPAGZClimate(coordinator).async_set_hvac_mode(HVACMode.FAN_ONLY)
 
-                    await climate.async_set_hvac_mode(HVACMode.FAN_ONLY)
+        self.assertEqual(
+            [write[1].hex() for write in transport.writes],
+            ["a0150580000130b0000145f201022000c4010100d0000141"],
+        )
+        self.assertTrue(coordinator.data.state.power)
+        self.assertEqual(coordinator.data.state.mode, HvacMode.FAN_ONLY)
+        self.assertTrue(coordinator.data.state.nanoe)
+        self.assertTrue(coordinator.data.state.alone_nanoe)
 
-                    self.assertEqual(
-                        transport.writes,
-                        [
-                            (
-                                "0000b006-0000-1000-8000-00805f9b34fb",
-                                bytes.fromhex(expected),
-                                True,
-                            )
-                        ],
-                    )
-                    self.assertTrue(climate.available)
-                    self.assertEqual(climate.hvac_mode, HVACMode.FAN_ONLY)
-                    self.assertIs(nanoe.is_on, confirmed_nanoe)
-                    self.assertTrue(nanoe.available)
-                    self.assertFalse(coordinator.data.state.alone_nanoe)
-                    self.assertEqual(
-                        coordinator.last_command_confirmation.status,
-                        "confirmed",
-                    )
+    async def test_fan_mode_with_nanoex_accepts_firmware_marker(self) -> None:
+        initial = A1.replace(
+            bytes.fromhex("b0000143"), bytes.fromhex("b0000145")
+        ).replace(bytes.fromhex("f201022000"), bytes.fromhex("f201020000"))
+        confirmation = initial.replace(
+            bytes.fromhex("f201020000"), bytes.fromhex("f201022000")
+        ).replace(bytes.fromhex("c4010100"), bytes.fromhex("c4010101"))
+        expected_frames = {
+            True: "a0150580000130b0000145f201022000c4010100d0000141",
+            False: "a0110480000130b0000145f201022000c4010100",
+        }
+        for beep, expected in expected_frames.items():
+            with self.subTest(beep=beep):
+                transport = ControlGatt(
+                    initial_state=initial, confirmations=(confirmation,)
+                )
+                coordinator = PAPAGZCoordinator(
+                    None,
+                    "address-one",
+                    client=PapagzClient(
+                        address="address-one",
+                        ble_device=object(),
+                        connector=lambda *_args, **_kwargs: _resolved(transport),
+                        indication_timeout=0.01,
+                    ),
+                    beep_on_command=beep,
+                )
+                await coordinator.async_refresh()
+
+                await coordinator.async_write_command(
+                    CommandIntent(mode=HvacMode.FAN_ONLY, nanoe=True)
+                )
+
+                self.assertEqual(
+                    transport.writes,
+                    [
+                        (
+                            "0000b006-0000-1000-8000-00805f9b34fb",
+                            bytes.fromhex(expected),
+                            True,
+                        )
+                    ],
+                )
+                self.assertTrue(coordinator.data.state.power)
+                self.assertEqual(coordinator.data.state.mode, HvacMode.FAN_ONLY)
+                self.assertTrue(coordinator.data.state.nanoe)
+                self.assertTrue(coordinator.data.state.alone_nanoe)
+                self.assertEqual(
+                    coordinator.last_command_confirmation.status,
+                    "confirmed",
+                )
 
     async def test_sleep_waits_for_matching_fan_and_illumination_readback(self) -> None:
         preset_only = A1.replace(
@@ -3068,6 +3109,10 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
                     confirmation = A1.replace(
                         bytes.fromhex("b0000143"), bytes((0xB0, 0, 1, mode_raw))
                     )
+                    if requested == HVACMode.FAN_ONLY:
+                        confirmation = confirmation.replace(
+                            bytes.fromhex("c4010100"), bytes.fromhex("c4010101")
+                        )
                 transport = ControlGatt(initial_state=A1, confirmations=(confirmation,))
                 coordinator = PAPAGZCoordinator(
                     None,

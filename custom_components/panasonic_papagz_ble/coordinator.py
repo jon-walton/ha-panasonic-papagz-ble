@@ -421,7 +421,6 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
                         expected_nanoe = confirmed_snapshot.state.nanoe
                     expected_power = patch.power
                     if patch.nanoe is not None:
-                        standalone = bool(confirmed_snapshot.state.alone_nanoe)
                         ordinary_nanoe_exit = any(
                             (
                                 patch.mode is not None,
@@ -430,14 +429,15 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
                                 patch.preset is not None,
                             )
                         )
-                        standalone_request = not ordinary_nanoe_exit and (
-                            standalone
-                            or (not confirmed_snapshot.state.power and patch.nanoe)
+                        standalone_request = (
+                            not ordinary_nanoe_exit
+                            and not confirmed_snapshot.state.power
+                            and bool(
+                                patch.nanoe or confirmed_snapshot.state.alone_nanoe
+                            )
                         )
                         if standalone_request:
-                            expected_power = not (
-                                standalone and patch.nanoe is False
-                            )
+                            expected_power = bool(patch.nanoe)
                             expected_mode = HvacMode.FAN_ONLY
                             expected_nanoe = True
                             expected_alone_nanoe = True
@@ -448,7 +448,17 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
                                 expected_temperature = int(
                                     confirmed_snapshot.state.target_temperature
                                 )
-                            expected_alone_nanoe = False
+                            expected_alone_nanoe = bool(
+                                expected_power
+                                and expected_mode == HvacMode.FAN_ONLY
+                                and expected_nanoe
+                            )
+                    if (
+                        confirmed_snapshot.state.power
+                        and expected_mode == HvacMode.FAN_ONLY
+                        and expected_nanoe
+                    ):
+                        expected_alone_nanoe = True
                     if patch.preset == PresetMode.BOOST:
                         expected_mode = patch.mode or confirmed_snapshot.state.mode
                         expected_temperature = int(
