@@ -960,6 +960,15 @@ def encode_command(
         if confirmed_mode is None or confirmed_power is None:
             raise ProtocolError("nanoeX requires confirmed air-conditioner state")
         standalone = bool(confirmed_alone_nanoe)
+        if (
+            intent.nanoe
+            and confirmed_power
+            and confirmed_mode == HvacMode.FAN_ONLY
+            and not standalone
+        ):
+            raise ProtocolError(
+                "nanoeX activation is not supported in ordinary fan-only operation"
+            )
         if standalone or not confirmed_power:
             if not intent.nanoe and not standalone:
                 raise ProtocolError("nanoeX is already inactive while powered off")
@@ -1047,6 +1056,8 @@ def encode_command(
             properties.append(_tlv(0x8000, bytes((0x30 if power else 0x31,))))
         if parsed_mode is not None:
             properties.append(_tlv(0xB000, bytes((_HVAC_MODE_BYTES[parsed_mode],))))
+            if parsed_mode == HvacMode.FAN_ONLY:
+                properties.append(_tlv(0xF201, b"\x00\x00"))
             properties.append(_tlv(0xC401, b"\x00"))
 
     if parsed_preset is not None and confirmed_alone_nanoe:
@@ -1060,6 +1071,10 @@ def encode_command(
         if confirmed_mode is None:
             raise ProtocolError("nanoeX requires a confirmed HVAC mode")
         command_mode = parsed_mode or preset_mode or confirmed_mode
+        if intent.nanoe and command_mode == HvacMode.FAN_ONLY:
+            raise ProtocolError(
+                "nanoeX activation is not supported in ordinary fan-only operation"
+            )
         property_epcs = [int.from_bytes(prop[:2], "big") for prop in properties]
         if 0x8000 not in property_epcs:
             properties.append(_tlv(0x8000, b"\x30"))
