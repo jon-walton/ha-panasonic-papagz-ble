@@ -6,12 +6,18 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 import inspect
+import logging
 from typing import Any
 
-from .const import INDICATE_CHARACTERISTIC_UUID, READ_CHARACTERISTIC_UUID
+from .const import (
+    INDICATE_CHARACTERISTIC_UUID,
+    READ_CHARACTERISTIC_UUID,
+    WRITE_CHARACTERISTIC_UUID,
+)
 from .protocol import (
     Capabilities,
     ConfirmedState,
+    HvacMode,
     Identity,
     ProtocolError,
     decode_capabilities,
@@ -24,12 +30,19 @@ class PapagzClientError(RuntimeError):
     """A PAPAGZ transaction failed at the client/transport boundary."""
 
 
+_LOGGER = logging.getLogger(__name__)
+
+
 class MissingIdentityError(PapagzClientError):
     """The transaction completed without a B1 DevID indication."""
 
 
 class MissingStateError(PapagzClientError):
     """The transaction completed without an A1 confirmed-state indication."""
+
+
+class UnconfirmedWriteError(MissingStateError):
+    """A GATT write completed but no matching A1 indication arrived."""
 
 
 @dataclass(frozen=True)
@@ -107,6 +120,78 @@ class PapagzClient:
             max_attempts=1,
             timeout=self._connect_timeout,
         )
+
+    async def async_write_command(
+        self,
+        frame: bytes,
+        *,
+        expected_power: bool | None = None,
+        expected_mode: HvacMode | None = None,
+        expected_temperature: int | None = None,
+    ) -> ConfirmedState:
+        """Write one frame and return only a matching confirmed A1 state."""
+
+        async with self._lock:
+            transport = await self._connect(self._resolve_device())
+            confirmed: ConfirmedState | None = None
+            protocol_error: ProtocolError | None = None
+            complete = asyncio.Event()
+
+            def matches(state: ConfirmedState) -> bool:
+                return (
+                    (expected_power is None or state.power is expected_power)
+                    and (expected_mode is None or state.mode == expected_mode)
+                    and (
+                        expected_temperature is None
+                        or state.target_temperature == expected_temperature
+                    )
+                )
+
+            def handle_indication(_sender: Any, data: bytearray) -> None:
+                nonlocal confirmed, protocol_error
+                raw = bytes(data)
+                if not raw or raw[0] != 0xA1:
+                    return
+                try:
+                    state = decode_confirmed_state(raw)
+                except ProtocolError as exc:
+                    protocol_error = exc
+                    complete.set()
+                    return
+                if matches(state):
+                    confirmed = state
+                    complete.set()
+
+            try:
+                await transport.start_notify(INDICATE_CHARACTERISTIC_UUID, handle_indication)
+                try:
+                    await transport.write_gatt_char(
+                        WRITE_CHARACTERISTIC_UUID, frame, response=True
+                    )
+                    try:
+                        await asyncio.wait_for(
+                            complete.wait(), timeout=self._indication_timeout
+                        )
+                    except TimeoutError:
+                        _LOGGER.warning(
+                            "PAPAGZ write to %s completed but confirmation is unconfirmed",
+                            self.address,
+                        )
+                        raise UnconfirmedWriteError(
+                            "the GATT write completed without a matching A1 confirmation"
+                        ) from None
+                    if protocol_error is not None:
+                        raise protocol_error
+                    if confirmed is None:  # defensive for malformed event handling
+                        raise UnconfirmedWriteError(
+                            "the GATT write completed without a matching A1 confirmation"
+                        )
+                finally:
+                    await transport.stop_notify(INDICATE_CHARACTERISTIC_UUID)
+            finally:
+                await transport.disconnect()
+
+            return confirmed
 
     async def async_read_snapshot(self) -> AirConditionerSnapshot:
         """Subscribe, trigger, and return one complete confirmed snapshot."""
