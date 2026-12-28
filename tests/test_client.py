@@ -1,9 +1,12 @@
 import unittest
 
 from custom_components.panasonic_papagz_ble.client import (
+    GattTransportError,
     MissingIdentityError,
+    MissingStateError,
     PapagzClient,
 )
+from custom_components.panasonic_papagz_ble.protocol import HvacMode
 
 
 B1 = bytes.fromhex(
@@ -48,6 +51,23 @@ class FakeGattTransport:
         self.disconnected = True
 
 
+class CommandGattTransport(FakeGattTransport):
+    """Fake GATT session with an initial state and post-write confirmation."""
+
+    def __init__(self, *, initial_state: bytes, confirmation: bytes) -> None:
+        super().__init__(frames=(B1, initial_state))
+        self.confirmation = confirmation
+        self.writes: list[bytes] = []
+
+    async def read_gatt_char(self, uuid: str) -> bytes:
+        return await super().read_gatt_char(uuid)
+
+    async def write_gatt_char(self, uuid: str, data: bytes, *, response=None) -> None:
+        self.writes.append(bytes(data))
+        assert self.callback is not None
+        self.callback(None, bytearray(self.confirmation))
+
+
 class PapagzClientTests(unittest.IsolatedAsyncioTestCase):
     async def test_reads_through_real_protocol_path_using_fake_gatt(self) -> None:
         transport = FakeGattTransport(frames=(B1, A1))
@@ -69,6 +89,100 @@ class PapagzClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(transport.read_uuid, "0000b008-0000-1000-8000-00805f9b34fb")
         self.assertEqual(transport.stopped_uuid, "0000b007-0000-1000-8000-00805f9b34fb")
         self.assertTrue(transport.disconnected)
+
+    async def test_command_retries_setup_before_write_without_replaying_attempt(self) -> None:
+        command_transport = CommandGattTransport(initial_state=A1, confirmation=A1)
+        connector_calls = 0
+
+        async def connector(*_args, **_kwargs):
+            nonlocal connector_calls
+            connector_calls += 1
+            if connector_calls == 1:
+                raise OSError("radio busy")
+            return command_transport
+
+        client = PapagzClient(
+            address="route-address",
+            device=object(),
+            connector=connector,
+            indication_timeout=0.01,
+        )
+
+        state = await client.async_write_command(
+            bytes.fromhex("a0080280000130d0000141"),
+            expected_power=True,
+            expected_mode=HvacMode.HEAT,
+            expected_temperature=19,
+        )
+
+        self.assertTrue(state.power)
+        self.assertEqual(connector_calls, 2)
+        self.assertEqual(len(command_transport.writes), 1)
+
+    async def test_command_initial_state_is_bounded_before_any_write(self) -> None:
+        transports = [
+            CommandGattTransport(initial_state=A1, confirmation=A1),
+            CommandGattTransport(initial_state=A1, confirmation=A1),
+        ]
+        for transport in transports:
+            transport.frames = (B1,)
+        connector_calls = 0
+
+        async def connector(*_args, **_kwargs):
+            nonlocal connector_calls
+            transport = transports[connector_calls]
+            connector_calls += 1
+            return transport
+
+        client = PapagzClient(
+            address="route-address",
+            device=object(),
+            connector=connector,
+            indication_timeout=0.01,
+        )
+
+        with self.assertRaisesRegex(MissingStateError, "initial A1"):
+            await client.async_write_command(
+                bytes.fromhex("a0080280000130d0000141"), expected_power=True
+            )
+
+        self.assertEqual(connector_calls, 2)
+        self.assertTrue(all(not transport.writes for transport in transports))
+
+    async def test_write_failure_is_not_replayed_on_a_new_connection(self) -> None:
+        class FailingWriteGatt(CommandGattTransport):
+            async def write_gatt_char(self, uuid, data, *, response=None) -> None:
+                self.writes.append(bytes(data))
+                raise OSError("write response was lost")
+
+        transport = FailingWriteGatt(initial_state=A1, confirmation=A1)
+        connector_calls = 0
+        configured_timeout = None
+
+        async def connector(_device, timeout):
+            nonlocal connector_calls, configured_timeout
+            connector_calls += 1
+            configured_timeout = timeout
+            return transport
+
+        client = PapagzClient(
+            address="route-address",
+            device=object(),
+            connector=connector,
+            connect_timeout=15.0,
+            indication_timeout=0.01,
+        )
+
+        with self.assertRaises(GattTransportError) as raised:
+            await client.async_write_command(
+                bytes.fromhex("a0080280000130d0000141"),
+                expected_power=True,
+            )
+
+        self.assertTrue(raised.exception.write_attempted)
+        self.assertEqual(connector_calls, 1)
+        self.assertEqual(configured_timeout, 15.0)
+        self.assertEqual(len(transport.writes), 1)
 
     async def test_missing_identity_fails_instead_of_using_ble_address(self) -> None:
         transport = FakeGattTransport(frames=(A1,))

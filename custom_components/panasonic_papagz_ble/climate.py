@@ -104,6 +104,12 @@ class PAPAGZClimate(CoordinatorEntity[PAPAGZCoordinator], ClimateEntity):
         return self._attr_target_temperature_step
 
     @property
+    def available(self) -> bool:
+        """Use the coordinator's three-failure availability policy."""
+
+        return self.coordinator.available
+
+    @property
     def hvac_mode(self) -> HVACMode:
         """Return the latest confirmed HVAC mode, preserving OFF separately."""
 

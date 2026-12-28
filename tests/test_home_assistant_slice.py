@@ -1,3 +1,5 @@
+import asyncio
+from datetime import timedelta
 import json
 from pathlib import Path
 import sys
@@ -178,6 +180,20 @@ class DiscoveryGatt:
 
     async def disconnect(self) -> None:
         pass
+
+
+class BlockingPollGatt(DiscoveryGatt):
+    """A GATT poll that remains in progress until the test releases it."""
+
+    def __init__(self, *, initial_state: bytes) -> None:
+        super().__init__((B1, initial_state))
+        self.read_started = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def read_gatt_char(self, uuid: str) -> bytes:
+        self.read_started.set()
+        await self.release.wait()
+        return await super().read_gatt_char(uuid)
 
 
 class ControlGatt:
@@ -470,6 +486,242 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(coordinator.data.state.power)
         self.assertEqual(len(transport.writes), 1)
+
+    async def test_closely_sequential_intents_coalesce_to_one_final_patch(self) -> None:
+        confirmation = A1.replace(bytes.fromhex("b0000143"), bytes.fromhex("b0000142")).replace(
+            bytes.fromhex("b3000113"), bytes.fromhex("b3000115")
+        )
+        transport = ControlGatt(initial_state=A1, confirmations=(confirmation,))
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(transport),
+                indication_timeout=0.01,
+            ),
+        )
+        await coordinator.async_refresh()
+        entity = PAPAGZClimate(coordinator)
+
+        await asyncio.gather(
+            entity.async_set_hvac_mode(HVACMode.COOL),
+            entity.async_set_temperature(temperature=21),
+        )
+
+        self.assertEqual(len(transport.writes), 1)
+        self.assertEqual(
+            transport.writes[0][1],
+            bytes.fromhex("a0100480000130b0000142b3000115d0000141"),
+        )
+        self.assertEqual(entity.hvac_mode, HVACMode.COOL)
+        self.assertEqual(entity.target_temperature, 21.0)
+
+    async def test_queued_command_is_encoded_from_the_poll_fresh_state(self) -> None:
+        fan_only = A1.replace(bytes.fromhex("b0000143"), bytes.fromhex("b0000145"))
+        transports = iter((
+            DiscoveryGatt((B1, A1)),
+            BlockingPollGatt(initial_state=fan_only),
+            ControlGatt(initial_state=fan_only, confirmations=(fan_only,)),
+        ))
+        blocking_poll = None
+
+        async def connector(*_args, **_kwargs):
+            nonlocal blocking_poll
+            transport = next(transports)
+            if isinstance(transport, BlockingPollGatt):
+                blocking_poll = transport
+            return transport
+
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                device=object(),
+                connector=connector,
+                indication_timeout=0.01,
+            ),
+            command_coalesce_delay=0.01,
+        )
+        await coordinator.async_refresh()
+        entity = PAPAGZClimate(coordinator)
+        poll = asyncio.create_task(coordinator.async_refresh())
+        await asyncio.sleep(0)
+        assert blocking_poll is not None
+        await blocking_poll.read_started.wait()
+        command = asyncio.create_task(entity.async_set_temperature(temperature=21))
+        await asyncio.sleep(0.02)
+        blocking_poll.release.set()
+        await poll
+
+        with self.assertRaisesRegex(ServiceValidationError, "fan-only"):
+            await command
+
+    async def test_active_poll_precedes_queued_command_while_other_unit_remains_independent(self) -> None:
+        first_initial = DiscoveryGatt((B1, A1_OFF))
+        blocking_poll = BlockingPollGatt(initial_state=A1_OFF)
+        first_command = ControlGatt(initial_state=A1_OFF, confirmations=(A1,))
+        first_transports = iter((first_initial, blocking_poll, first_command))
+
+        second_initial = DiscoveryGatt((B1, A1_OFF))
+        second_command = ControlGatt(initial_state=A1_OFF, confirmations=(A1,))
+        second_transports = iter((second_initial, second_command))
+
+        async def first_connector(*_args, **_kwargs):
+            return next(first_transports)
+
+        async def second_connector(*_args, **_kwargs):
+            return next(second_transports)
+
+        first = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                device=object(),
+                connector=first_connector,
+                indication_timeout=0.01,
+            ),
+            command_coalesce_delay=0.01,
+        )
+        second = PAPAGZCoordinator(
+            None,
+            "address-two",
+            client=PapagzClient(
+                address="address-two",
+                device=object(),
+                connector=second_connector,
+                indication_timeout=0.01,
+            ),
+            command_coalesce_delay=0.01,
+        )
+        await first.async_refresh()
+        await second.async_refresh()
+
+        poll = asyncio.create_task(first.async_refresh())
+        await blocking_poll.read_started.wait()
+        first_write = asyncio.create_task(PAPAGZClimate(first).async_turn_on())
+        await asyncio.sleep(0.03)
+        self.assertEqual(first_command.writes, [])
+
+        await PAPAGZClimate(second).async_turn_on()
+        self.assertEqual(len(second_command.writes), 1)
+        self.assertTrue(second.data.state.power)
+
+        blocking_poll.release.set()
+        await poll
+        await first_write
+        self.assertEqual(len(first_command.writes), 1)
+        self.assertTrue(first.data.state.power)
+
+    async def test_poll_failures_retain_state_then_unavailable_after_three_and_recover(self) -> None:
+        transports = iter((
+            DiscoveryGatt((B1, A1)),
+            OSError("first radio outage"),
+            OSError("second radio outage"),
+            OSError("third radio outage"),
+            DiscoveryGatt((B1, A1)),
+        ))
+
+        async def connector(*_args, **_kwargs):
+            outcome = next(transports)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                device=object(),
+                connector=connector,
+                indication_timeout=0.01,
+            ),
+        )
+        await coordinator.async_refresh()
+        entity = PAPAGZClimate(coordinator)
+        original_state = coordinator.data.state
+
+        for failure_number in range(1, 4):
+            with self.subTest(failure_number=failure_number):
+                with self.assertRaises(RuntimeError):
+                    await coordinator.async_refresh()
+                self.assertIs(coordinator.data.state, original_state)
+                self.assertEqual(entity.available, failure_number < 3)
+
+        with self.assertLogs(
+            "custom_components.panasonic_papagz_ble.coordinator", level="INFO"
+        ) as logs:
+            await coordinator.async_refresh()
+
+        self.assertTrue(entity.available)
+        self.assertTrue(any("successful recovery" in message for message in logs.output))
+
+    async def test_poll_schedule_follows_confirmed_power_and_command_readback_resets_it(self) -> None:
+        initial = DiscoveryGatt((B1, A1))
+        confirmation = ControlGatt(initial_state=A1, confirmations=(A1_OFF,))
+        connector_calls = 0
+
+        async def connector(*_args, **_kwargs):
+            nonlocal connector_calls
+            connector_calls += 1
+            return initial if connector_calls == 1 else confirmation
+
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                device=object(),
+                connector=connector,
+                indication_timeout=0.01,
+            ),
+        )
+        await coordinator.async_refresh()
+        self.assertEqual(coordinator.update_interval, timedelta(seconds=60))
+
+        await PAPAGZClimate(coordinator).async_turn_off()
+
+        self.assertEqual(coordinator.update_interval, timedelta(seconds=300))
+
+    async def test_later_matching_poll_reconciles_an_unconfirmed_write_without_replay(self) -> None:
+        initial = DiscoveryGatt((B1, A1_OFF))
+        unconfirmed = ControlGatt(initial_state=A1_OFF, confirmations=(A1_OFF,))
+        reconciled = DiscoveryGatt((B1, A1))
+        transports = iter((initial, unconfirmed, reconciled))
+
+        async def connector(*_args, **_kwargs):
+            return next(transports)
+
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                device=object(),
+                connector=connector,
+                indication_timeout=0.01,
+            ),
+        )
+        await coordinator.async_refresh()
+        entity = PAPAGZClimate(coordinator)
+
+        with self.assertRaises(HomeAssistantError):
+            await entity.async_turn_on()
+        self.assertFalse(coordinator.data.state.power)
+        self.assertEqual(len(unconfirmed.writes), 1)
+
+        with self.assertLogs(
+            "custom_components.panasonic_papagz_ble.coordinator", level="INFO"
+        ) as logs:
+            await coordinator.async_refresh()
+
+        self.assertTrue(coordinator.data.state.power)
+        self.assertEqual(len(unconfirmed.writes), 1)
+        self.assertTrue(any("reconciled" in message for message in logs.output))
 
     async def test_unconfirmed_write_keeps_old_state_logs_and_is_not_replayed(self) -> None:
         transport = ControlGatt(initial_state=A1_OFF, confirmations=(A1_OFF,))
