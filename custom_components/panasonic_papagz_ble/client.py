@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, replace, replace
 import inspect
 import logging
 from typing import Any
@@ -156,6 +156,8 @@ class PapagzClient:
         teardown_timeout: float = 1.0,
         indication_timeout: float = 5.0,
         command_setup_attempts: int = 2,
+        session_linger_seconds: float = 0.0,
+        disconnect_cooldown: float = 0.0,
     ) -> None:
         self.address = address
         self._hass = hass
@@ -168,7 +170,12 @@ class PapagzClient:
         self._teardown_timeout = teardown_timeout
         self._indication_timeout = indication_timeout
         self._command_setup_attempts = max(1, command_setup_attempts)
+        self._session_linger_seconds = max(0.0, session_linger_seconds)
+        self._disconnect_cooldown = max(0.0, disconnect_cooldown)
         self._lock = _route_transaction_lock(hass, address)
+        self._active_session: _InitialSession | None = None
+        self._linger_task: asyncio.Task[None] | None = None
+        self._last_disconnect_at: float | None = None
 
     def _validate_route(
         self,
@@ -204,6 +211,12 @@ class PapagzClient:
         return ble_device
 
     async def _connect(self, ble_device: Any) -> Any:
+        if self._disconnect_cooldown > 0 and self._last_disconnect_at is not None:
+            elapsed = asyncio.get_running_loop().time() - self._last_disconnect_at
+            remaining_cooldown = self._disconnect_cooldown - elapsed
+            if remaining_cooldown > 0:
+                await asyncio.sleep(remaining_cooldown)
+
         async def connect() -> Any:
             if self._connector is not None:
                 connected = self._connector(ble_device, self._connect_timeout)
@@ -268,6 +281,48 @@ class PapagzClient:
             )
         except Exception as exc:
             _LOGGER.debug("PAPAGZ disconnect failed for %s: %s", self.address, exc)
+        finally:
+            try:
+                self._last_disconnect_at = asyncio.get_running_loop().time()
+            except RuntimeError:
+                pass
+
+    def _cancel_linger_task(self) -> None:
+        task = self._linger_task
+        self._linger_task = None
+        if task is not None and not task.done():
+            task.cancel()
+
+    async def _close_active_session_unlocked(self) -> None:
+        session = self._active_session
+        self._active_session = None
+        if session is not None:
+            await self._cleanup_transport(session.transport, notify_started=True)
+
+    async def _async_linger_close(self) -> None:
+        try:
+            await asyncio.sleep(self._session_linger_seconds)
+        except asyncio.CancelledError:
+            return
+        async with self._lock:
+            if self._linger_task is asyncio.current_task():
+                self._linger_task = None
+                await self._close_active_session_unlocked()
+
+    async def async_close(self) -> None:
+        """Close any lingering BLE session and cancel its idle timer."""
+
+        self._cancel_linger_task()
+        async with self._lock:
+            self._cancel_linger_task()
+            await self._close_active_session_unlocked()
+
+    def _schedule_session_linger(
+        self, session: _InitialSession, confirmed_state: ConfirmedState
+    ) -> None:
+        self._cancel_linger_task()
+        self._active_session = replace(session, state=confirmed_state)
+        self._linger_task = asyncio.create_task(self._async_linger_close())
 
     async def _connect_and_read_initial_state(
         self,
@@ -356,50 +411,75 @@ class PapagzClient:
         """
 
         async with self._lock:
+            self._cancel_linger_task()
+            session: _InitialSession | None = None
             transport: Any | None = None
             notify_started = False
             last_setup_error: Exception | None = None
-            for attempt in range(self._command_setup_attempts):
-                transport = None
-                notify_started = False
-                awaiting_confirmation = False
 
-                try:
-                    session = await self._connect_and_read_initial_state(
-                        expected_identity=expected_identity
-                    )
-                    transport = session.transport
-                    notify_started = True
-                    collection = session.collection
-                    capabilities = session.capabilities
-                    pre_write_state = session.state
-                    collection.expect(
-                        expected,
-                        allow_omitted_epcs=frozenset({0x6C01, 0xC101}),
-                    )
-                    awaiting_confirmation = True
-                except asyncio.CancelledError:
-                    raise
-                except (IdentityMismatchError, UnsupportedTemperatureStepError) as exc:
-                    last_setup_error = exc
-                    break
-                except Exception as exc:
-                    last_setup_error = exc
-                    if attempt + 1 < self._command_setup_attempts:
-                        _LOGGER.warning(
-                            "PAPAGZ GATT setup failed for %s before write; retrying once: %s",
-                            self.address,
-                            exc,
-                        )
-                        await asyncio.sleep(0.25)
-                        continue
-                    break
+            if self._active_session is not None:
+                lingered = self._active_session
+                self._active_session = None
+                if getattr(lingered.transport, "is_connected", True):
+                    session = lingered
                 else:
-                    break
-            else:  # pragma: no cover - the loop always breaks on success or exhaustion
-                raise AssertionError("unreachable command setup loop")
+                    await self._cleanup_transport(lingered.transport, notify_started=True)
 
-            if not awaiting_confirmation or transport is None:
+            if session is not None:
+                transport = session.transport
+                notify_started = True
+                collection = session.collection
+                capabilities = session.capabilities
+                pre_write_state = session.state
+                collection.state = pre_write_state
+                collection.expect(
+                    expected,
+                    allow_omitted_epcs=frozenset({0x6C01, 0xC101}),
+                )
+                awaiting_confirmation = True
+            else:
+                awaiting_confirmation = False
+                for attempt in range(self._command_setup_attempts):
+                    transport = None
+                    notify_started = False
+                    awaiting_confirmation = False
+
+                    try:
+                        session = await self._connect_and_read_initial_state(
+                            expected_identity=expected_identity
+                        )
+                        transport = session.transport
+                        notify_started = True
+                        collection = session.collection
+                        capabilities = session.capabilities
+                        pre_write_state = session.state
+                        collection.expect(
+                            expected,
+                            allow_omitted_epcs=frozenset({0x6C01, 0xC101}),
+                        )
+                        awaiting_confirmation = True
+                    except asyncio.CancelledError:
+                        raise
+                    except (IdentityMismatchError, UnsupportedTemperatureStepError) as exc:
+                        last_setup_error = exc
+                        break
+                    except Exception as exc:
+                        last_setup_error = exc
+                        if attempt + 1 < self._command_setup_attempts:
+                            _LOGGER.warning(
+                                "PAPAGZ GATT setup failed for %s before write; retrying once: %s",
+                                self.address,
+                                exc,
+                            )
+                            await asyncio.sleep(0.25)
+                            continue
+                        break
+                    else:
+                        break
+                else:  # pragma: no cover - the loop always breaks on success or exhaustion
+                    raise AssertionError("unreachable command setup loop")
+
+            if not awaiting_confirmation or transport is None or session is None:
                 error = last_setup_error or MissingStateError("command setup failed")
                 _LOGGER.warning("PAPAGZ GATT failure for %s during setup: %s", self.address, error)
                 if isinstance(error, (PapagzClientError, ProtocolError)):
@@ -447,6 +527,10 @@ class PapagzClient:
                             "new A1; reusing the immediately preceding full state",
                             self.address,
                         )
+                        if self._session_linger_seconds > 0:
+                            self._schedule_session_linger(session, pre_write_state)
+                            transport = None
+                            notify_started = False
                         return pre_write_state
                     if readback_epcs and not collection.saw_unmatched_state:
                         _LOGGER.info(
@@ -484,7 +568,14 @@ class PapagzClient:
                         )
                     missing_readback = readback_epcs - set(collection.state.properties)
                     if not missing_readback:
-                        return _scale_state_temperature(capabilities, collection.state)
+                        confirmed = _scale_state_temperature(
+                            capabilities, collection.state
+                        )
+                        if self._session_linger_seconds > 0:
+                            self._schedule_session_linger(session, confirmed)
+                            transport = None
+                            notify_started = False
+                        return confirmed
 
                 await self._cleanup_transport(transport, notify_started=notify_started)
                 transport = None
@@ -553,6 +644,8 @@ class PapagzClient:
     ) -> AirConditionerSnapshot:
         """Subscribe, trigger, and return one complete confirmed snapshot."""
 
+        self._cancel_linger_task()
+        await self._close_active_session_unlocked()
         try:
             session = await self._connect_and_read_initial_state(
                 ble_device=ble_device,

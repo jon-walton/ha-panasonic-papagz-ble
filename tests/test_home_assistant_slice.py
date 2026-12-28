@@ -1067,6 +1067,82 @@ class ConfigFlowTests(unittest.IsolatedAsyncioTestCase):
         )
         await coordinator.async_shutdown()
 
+    async def test_setup_entry_configures_session_linger_and_closes_on_unload(
+        self,
+    ) -> None:
+        class BurstGatt(ControlGatt):
+            def __init__(self) -> None:
+                super().__init__(initial_state=A1_OFF, confirmations=(A1,))
+                self.disconnected = False
+                self.is_connected = True
+
+            async def write_gatt_char(
+                self, uuid: str, data: bytes, *, response: bool | None = None
+            ) -> None:
+                self.writes.append((uuid, bytes(data), response))
+                next_frame = (
+                    A1
+                    if len(self.writes) == 1
+                    else A1.replace(bytes.fromhex("b0000143"), bytes.fromhex("b0000142"))
+                )
+                self._current_state = next_frame
+                self.callback(None, bytearray(to_16_prop_a1(next_frame)))
+
+            async def disconnect(self) -> None:
+                self.disconnected = True
+                self.is_connected = False
+
+        initial_transport = DiscoveryGatt((B1, A1_OFF))
+        burst_transport = BurstGatt()
+        transports = iter((initial_transport, burst_transport))
+        captured_kwargs: dict[str, Any] = {}
+
+        def client_factory(*, address, **kwargs):
+            captured_kwargs.update(kwargs)
+            return PapagzClient(
+                address=address,
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(next(transports)),
+                indication_timeout=0.01,
+                **kwargs,
+            )
+
+        class FakeConfigEntries:
+            async def async_forward_entry_setups(self, _entry, _platforms) -> None:
+                pass
+
+            async def async_unload_platforms(self, _entry, _platforms) -> bool:
+                return True
+
+        entry = SimpleNamespace(
+            entry_id="entry-linger",
+            unique_id="B812DAFA44CC_0900_CS-Y18KT10N",
+            data={"address": "address-one"},
+            options={"beep_on_command": True},
+        )
+        hass = SimpleNamespace(data={}, config_entries=FakeConfigEntries())
+
+        with patch(
+            "custom_components.panasonic_papagz_ble.coordinator.PapagzClient",
+            side_effect=client_factory,
+        ):
+            self.assertTrue(await async_setup_entry(hass, entry))
+            coordinator = hass.data["panasonic_papagz_ble"]["entry-linger"]
+            await coordinator.initial_refresh_task
+
+            self.assertEqual(captured_kwargs["session_linger_seconds"], 3.0)
+            self.assertEqual(captured_kwargs["disconnect_cooldown"], 0.3)
+
+            climate = PAPAGZClimate(coordinator)
+            await climate.async_turn_on()
+            await climate.async_set_hvac_mode(HVACMode.COOL)
+
+            self.assertEqual(len(burst_transport.writes), 2)
+            self.assertFalse(burst_transport.disconnected)
+
+            self.assertTrue(await async_unload_entry(hass, entry))
+            self.assertTrue(burst_transport.disconnected)
+
     async def test_nonconnectable_discovery_is_rejected_before_gatt(self) -> None:
         flow = PAPAGZConfigFlow()
         flow._client_factory = lambda **_kwargs: self.fail("GATT should not be opened")
@@ -3166,6 +3242,8 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
                 transports = first_transports if address == "address-one" else second_transports
                 return next(transports)
 
+            kwargs["session_linger_seconds"] = 0.0
+            kwargs["disconnect_cooldown"] = 0.0
             return PapagzClient(
                 address=address,
                 ble_device=object(),

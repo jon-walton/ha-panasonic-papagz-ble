@@ -11,7 +11,9 @@ from .const import (
     CONF_PROTOCOL_DIAGNOSTICS,
     CONFIG_ENTRY_VERSION,
     DEFAULT_BEEP_ON_COMMAND,
+    DEFAULT_DISCONNECT_COOLDOWN,
     DEFAULT_PROTOCOL_DIAGNOSTICS,
+    DEFAULT_SESSION_LINGER_SECONDS,
     DOMAIN,
 )
 
@@ -40,6 +42,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         ),
         expected_identity=_identity_from_entry(entry),
         config_entry=entry,
+        session_linger_seconds=DEFAULT_SESSION_LINGER_SECONDS,
+        disconnect_cooldown=DEFAULT_DISCONNECT_COOLDOWN,
     )
 
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator

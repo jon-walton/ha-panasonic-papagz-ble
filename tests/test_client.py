@@ -815,6 +815,113 @@ class PapagzClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(flaky_readback.disconnected)
         self.assertTrue(good_readback.disconnected)
 
+    async def test_session_linger_reuses_open_connection_and_closes_after_idle(
+        self,
+    ) -> None:
+        cool_frame = A1.replace(bytes.fromhex("b0000143"), bytes.fromhex("b0000142"))
+        heat_frame = A1
+
+        class MultiWriteTransport(FakeGattTransport):
+            def __init__(self) -> None:
+                super().__init__(frames=(B1, A1))
+                self.writes: list[bytes] = []
+                self.is_connected = True
+
+            async def write_gatt_char(
+                self, _uuid: str, data: bytes, *, response: bool | None = None
+            ) -> None:
+                self.writes.append(bytes(data))
+                next_frame = cool_frame if len(self.writes) == 1 else heat_frame
+                self.callback(None, bytearray(to_16_prop_a1(next_frame)))
+
+        first_transport = MultiWriteTransport()
+        second_transport = MultiWriteTransport()
+        transports = iter((first_transport, second_transport))
+        connect_times: list[float] = []
+
+        def connector(*_args, **_kwargs):
+            connect_times.append(asyncio.get_running_loop().time())
+            return _resolved(next(transports))
+
+        client = PapagzClient(
+            address="route-address",
+            ble_device=object(),
+            connector=connector,
+            indication_timeout=0.05,
+            session_linger_seconds=0.08,
+            disconnect_cooldown=0.05,
+        )
+
+        # First and second commands reuse one connection without disconnecting
+        state1 = await client.async_write_command(
+            bytes.fromhex("a00601b0000142"),
+            expected=CommandIntent(power=True, mode=HvacMode.COOL),
+        )
+        state2 = await client.async_write_command(
+            bytes.fromhex("a00601b0000143"),
+            expected=CommandIntent(power=True, mode=HvacMode.HEAT),
+        )
+        self.assertEqual(state1.mode, HvacMode.COOL)
+        self.assertEqual(state2.mode, HvacMode.HEAT)
+        self.assertEqual(len(connect_times), 1)
+        self.assertEqual(len(first_transport.writes), 2)
+        self.assertFalse(first_transport.disconnected)
+
+        # After idle linger expires, transport closes cleanly
+        await asyncio.sleep(0.12)
+        self.assertTrue(first_transport.disconnected)
+
+        # Next command reconnects cleanly after cooldown
+        await client.async_write_command(
+            bytes.fromhex("a00601b0000142"),
+            expected=CommandIntent(power=True, mode=HvacMode.COOL),
+        )
+        self.assertEqual(len(connect_times), 2)
+        await client.async_close()
+        self.assertTrue(second_transport.disconnected)
+
+    async def test_session_linger_reconnects_when_transport_dropped(self) -> None:
+        cool_frame = A1.replace(bytes.fromhex("b0000143"), bytes.fromhex("b0000142"))
+
+        class DroppableTransport(FakeGattTransport):
+            def __init__(self) -> None:
+                super().__init__(frames=(B1, A1))
+                self.writes: list[bytes] = []
+                self.is_connected = True
+
+            async def write_gatt_char(
+                self, _uuid: str, data: bytes, *, response: bool | None = None
+            ) -> None:
+                self.writes.append(bytes(data))
+                self.callback(None, bytearray(to_16_prop_a1(cool_frame)))
+
+        dropped = DroppableTransport()
+        fresh = DroppableTransport()
+        transports = iter((dropped, fresh))
+        client = PapagzClient(
+            address="route-address",
+            ble_device=object(),
+            connector=lambda *_args, **_kwargs: _resolved(next(transports)),
+            indication_timeout=0.05,
+            session_linger_seconds=0.5,
+        )
+
+        await client.async_write_command(
+            bytes.fromhex("a00601b0000142"),
+            expected=CommandIntent(power=True, mode=HvacMode.COOL),
+        )
+        dropped.is_connected = False
+
+        await client.async_write_command(
+            bytes.fromhex("a00601b0000142"),
+            expected=CommandIntent(power=True, mode=HvacMode.COOL),
+        )
+        self.assertTrue(dropped.disconnected)
+        self.assertEqual(len(dropped.writes), 1)
+        self.assertEqual(len(fresh.writes), 1)
+        await client.async_close()
+        self.assertTrue(fresh.disconnected)
+
 
 async def _resolved(value):
     return value

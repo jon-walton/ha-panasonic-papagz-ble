@@ -114,6 +114,8 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
         config_entry: Any | None = None,
         discovery_factory: Callable[[], Any] | None = None,
         client_factory: Callable[..., PapagzClient] | None = None,
+        session_linger_seconds: float = 0.0,
+        disconnect_cooldown: float = 0.0,
     ) -> None:
         super().__init__(
             hass,
@@ -125,6 +127,8 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
         self._hass = hass
         self._config_entry = config_entry
         self._client_factory = client_factory or PapagzClient
+        self._session_linger_seconds = session_linger_seconds
+        self._disconnect_cooldown = disconnect_cooldown
         self._discovery_factory = discovery_factory or (
             lambda: async_discover_papagz(hass)
         )
@@ -132,6 +136,8 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
             address=address,
             hass=hass,
             expected_identity=expected_identity,
+            session_linger_seconds=session_linger_seconds,
+            disconnect_cooldown=disconnect_cooldown,
         )
         self._rescan_task: asyncio.Task[None] | None = None
         self._command_coalesce_delay = command_coalesce_delay
@@ -430,6 +436,9 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
         for remove_listener in list(self._deferred_entity_unsubscribers):
             remove_listener()
         self._deferred_entity_unsubscribers.clear()
+        close_client = getattr(self.client, "async_close", None)
+        if callable(close_client):
+            await close_client()
 
     def register_deferred_listener(
         self, remove_listener: Callable[[], None]
@@ -482,6 +491,8 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
                         address=address,
                         hass=self._hass,
                         expected_identity=expected,
+                        session_linger_seconds=self._session_linger_seconds,
+                        disconnect_cooldown=self._disconnect_cooldown,
                     )
                     try:
                         snapshot = await candidate_client.async_read_snapshot(
@@ -512,8 +523,12 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
                         self._config_entry,
                         data=data,
                     )
+                    old_client = self.client
                     self.address = address
                     self.client = candidate_client
+                    close_old = getattr(old_client, "async_close", None)
+                    if callable(close_old):
+                        await close_old()
                     snapshot = self._record_transaction_success(snapshot)
                     self.async_set_updated_data(snapshot)
                     _LOGGER.info(
