@@ -462,7 +462,7 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
                             else confirmed_snapshot.state.target_temperature
                         )
                         expected_fan = patch.fan or FanMode.QUIET
-                        expected_illumination = True
+                        expected_illumination = False
                     elif patch.preset == PresetMode.NONE:
                         expected_mode = patch.mode or confirmed_snapshot.state.mode
                         expected_temperature = int(

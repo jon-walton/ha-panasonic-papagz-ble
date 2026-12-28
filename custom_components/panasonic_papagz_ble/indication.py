@@ -10,6 +10,7 @@ from .protocol import (
     CommandIntent,
     ConfirmedState,
     Identity,
+    IncompleteStateError,
     ProtocolError,
     decode_confirmed_state,
     decode_identity,
@@ -61,6 +62,8 @@ class PapagzIndicationCollection:
                 )
                 if self.expected_state is None or self.expected_state.matches(candidate):
                     self.state = candidate
+        except IncompleteStateError:
+            return
         except ProtocolError as exc:
             self.protocol_error = exc
             self.complete.set()

@@ -89,6 +89,7 @@ Its core observed decoding is:
 | `A000` | `41` | automatic fan |
 | `F401` | `41` | vertical position 1 |
 | `0D01` | `43` | horizontal center |
+| `C101` | `00` / `01` | panel lit (public ON) / panel dim (public OFF) |
 | `8800` | `42` | no active fault |
 | `8400` | `2a00000b010000000000` | error code `0000`, run-forbidden `0` |
 
@@ -98,7 +99,7 @@ A second observed complete frame differs only at `B300` (`14`, 20 °C) and `F401
 a177158000013084000a2a00000b01000000000088000142a0000141b0000143b30001140d0101431201030000006b0101006c0101016d0101006e0101006f0101007f011443532d3234000053e42e0000000a000000000000c0010100c1010100c4010100c80103000168c90103000168f201022000f4010142
 ```
 
-Unknown EPCs are retained as raw bytes while known state continues to decode. Declared frame length, property count, value length, and required core values are validated. Invalid framing raises `MalformedFrameError` with a deterministic message.
+Unknown EPCs are retained as raw bytes while known state continues to decode. Declared frame length, property count, value length, and required core values are validated. At the fake-GATT/client transaction boundary, a structurally valid but incomplete `A1` fragment is ignored while the transaction waits for a complete state; malformed framing or invalid required values still fails deterministically. Direct decoding reports incomplete fragments as `IncompleteStateError` and malformed input as `MalformedFrameError`.
 
 ## `0xA0` command encoding
 

@@ -5,8 +5,13 @@ from custom_components.panasonic_papagz_ble.client import (
     MissingIdentityError,
     MissingStateError,
     PapagzClient,
+    UnconfirmedWriteError,
 )
-from custom_components.panasonic_papagz_ble.protocol import CommandIntent, HvacMode
+from custom_components.panasonic_papagz_ble.protocol import (
+    CommandIntent,
+    HvacMode,
+    MalformedFrameError,
+)
 
 
 B1 = bytes.fromhex(
@@ -54,9 +59,13 @@ class FakeGattTransport:
 class CommandGattTransport(FakeGattTransport):
     """Fake GATT session with an initial state and post-write confirmation."""
 
-    def __init__(self, *, initial_state: bytes, confirmation: bytes) -> None:
+    def __init__(
+        self, *, initial_state: bytes, confirmation: bytes | tuple[bytes, ...]
+    ) -> None:
         super().__init__(frames=(B1, initial_state))
-        self.confirmation = confirmation
+        self.confirmations = (
+            (confirmation,) if isinstance(confirmation, bytes) else confirmation
+        )
         self.writes: list[bytes] = []
 
     async def read_gatt_char(self, uuid: str) -> bytes:
@@ -65,7 +74,21 @@ class CommandGattTransport(FakeGattTransport):
     async def write_gatt_char(self, uuid: str, data: bytes, *, response=None) -> None:
         self.writes.append(bytes(data))
         assert self.callback is not None
-        self.callback(None, bytearray(self.confirmation))
+        for confirmation in self.confirmations:
+            self.callback(None, bytearray(confirmation))
+
+
+def without_epc(frame: bytes, epc: int) -> bytes:
+    payload = frame[3:]
+    offset = 0
+    while offset < len(payload):
+        value_length = payload[offset + 2]
+        end = offset + 3 + value_length
+        if int.from_bytes(payload[offset : offset + 2], "big") == epc:
+            payload = payload[:offset] + payload[end:]
+            return bytes((0xA1, len(payload), frame[2] - 1)) + payload
+        offset = end
+    raise AssertionError(f"EPC 0x{epc:04X} not found")
 
 
 class PapagzClientTests(unittest.IsolatedAsyncioTestCase):
@@ -89,6 +112,128 @@ class PapagzClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(transport.read_uuid, "0000b008-0000-1000-8000-00805f9b34fb")
         self.assertEqual(transport.stopped_uuid, "0000b007-0000-1000-8000-00805f9b34fb")
         self.assertTrue(transport.disconnected)
+
+    async def test_poll_ignores_sparse_a1_until_a_complete_state_arrives(self) -> None:
+        transport = FakeGattTransport(
+            frames=(B1, without_epc(A1, 0x8000), A1)
+        )
+        client = PapagzClient(
+            address="route-address",
+            ble_device=object(),
+            connector=lambda *_args, **_kwargs: _resolved(transport),
+            indication_timeout=0.01,
+        )
+
+        snapshot = await client.async_read_snapshot()
+
+        self.assertTrue(snapshot.state.power)
+        self.assertEqual(snapshot.identity.dev_id, "B812DAFA44CC_0900_CS-Y18KT10N")
+
+    async def test_heat_to_fan_ignores_sparse_a1_until_complete_state(self) -> None:
+        fan_only = A1.replace(
+            bytes.fromhex("b0000143"), bytes.fromhex("b0000145")
+        )
+        transport = CommandGattTransport(
+            initial_state=A1,
+            confirmation=(without_epc(fan_only, 0x8000), fan_only),
+        )
+        transport.frames = (B1, without_epc(A1, 0x8000), A1)
+        client = PapagzClient(
+            address="route-address",
+            ble_device=object(),
+            connector=lambda *_args, **_kwargs: _resolved(transport),
+            indication_timeout=0.01,
+        )
+
+        state = await client.async_write_command(
+            bytes.fromhex("a00c0380000130b0000145c4010100"),
+            expected=CommandIntent(power=True, mode=HvacMode.FAN_ONLY),
+        )
+
+        self.assertTrue(state.power)
+        self.assertEqual(state.mode, HvacMode.FAN_ONLY)
+        self.assertEqual(
+            transport.writes,
+            [bytes.fromhex("a00c0380000130b0000145c4010100")],
+        )
+
+    async def test_poll_rejects_malformed_and_invalid_complete_a1(self) -> None:
+        invalid_required = without_epc(A1, 0x8000).replace(
+            bytes.fromhex("b0000143"), bytes.fromhex("b000017f")
+        )
+        invalid_cases = (
+            ("malformed", b"\xA1\x05\x01\x80"),
+            ("invalid-required", invalid_required),
+        )
+        for name, invalid in invalid_cases:
+            with self.subTest(path=name):
+                transport = FakeGattTransport(frames=(B1, invalid, A1))
+                client = PapagzClient(
+                    address="route-address",
+                    ble_device=object(),
+                    connector=lambda *_args, **_kwargs: _resolved(transport),
+                    indication_timeout=0.01,
+                )
+
+                with self.assertRaises(MalformedFrameError):
+                    await client.async_read_snapshot()
+
+    async def test_command_setup_rejects_malformed_and_invalid_a1_before_write(self) -> None:
+        invalid_required = without_epc(A1, 0x8000).replace(
+            bytes.fromhex("b0000143"), bytes.fromhex("b000017f")
+        )
+        invalid_cases = (
+            ("malformed", b"\xA1\x05\x01\x80"),
+            ("invalid-required", invalid_required),
+        )
+        for name, invalid in invalid_cases:
+            with self.subTest(path=name):
+                transport = CommandGattTransport(
+                    initial_state=A1, confirmation=A1
+                )
+                transport.frames = (B1, invalid, A1)
+                client = PapagzClient(
+                    address="route-address",
+                    ble_device=object(),
+                    connector=lambda *_args, **_kwargs: _resolved(transport),
+                    indication_timeout=0.01,
+                    command_setup_attempts=1,
+                )
+
+                with self.assertRaises(MalformedFrameError):
+                    await client.async_write_command(
+                        bytes.fromhex("a0080280000130d0000141"),
+                        expected=CommandIntent(power=True),
+                    )
+                self.assertEqual(transport.writes, [])
+
+    async def test_command_confirmation_rejects_malformed_and_invalid_a1(self) -> None:
+        invalid_required = without_epc(A1, 0x8000).replace(
+            bytes.fromhex("b0000143"), bytes.fromhex("b000017f")
+        )
+        invalid_cases = (
+            ("malformed", b"\xA1\x05\x01\x80"),
+            ("invalid-required", invalid_required),
+        )
+        for name, invalid in invalid_cases:
+            with self.subTest(path=name):
+                transport = CommandGattTransport(
+                    initial_state=A1, confirmation=(invalid, A1)
+                )
+                client = PapagzClient(
+                    address="route-address",
+                    ble_device=object(),
+                    connector=lambda *_args, **_kwargs: _resolved(transport),
+                    indication_timeout=0.01,
+                )
+
+                with self.assertRaises(UnconfirmedWriteError) as raised:
+                    await client.async_write_command(
+                        bytes.fromhex("a0080280000130d0000141"),
+                        expected=CommandIntent(power=True),
+                    )
+                self.assertTrue(raised.exception.write_attempted)
+                self.assertEqual(len(transport.writes), 1)
 
     async def test_command_retries_setup_before_write_without_replaying_attempt(self) -> None:
         command_transport = CommandGattTransport(initial_state=A1, confirmation=A1)

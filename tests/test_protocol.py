@@ -134,13 +134,28 @@ class ConfirmedStateTests(unittest.TestCase):
         self.assertEqual(state.horizontal_vane, VanePosition.CENTER)
         self.assertTrue(state.nanoe)
         self.assertFalse(state.alone_nanoe)
-        self.assertFalse(state.illumination)
+        self.assertTrue(state.illumination)
+        self.assertEqual(state.properties[0xC101], b"\x00")
         self.assertTrue(state.aux_heat)
         self.assertFalse(state.fault_active)
         self.assertEqual(state.error_code, "0000")
         self.assertEqual(state.run_forbidden, 0)
         self.assertIsNone(state.humidity)
         self.assertNotIn(0x7A01, state.unknown_properties)
+
+    def test_decodes_illumination_as_lit_for_raw_zero_and_dim_for_raw_one(self) -> None:
+        frame = bytes.fromhex(
+            "a17715"
+            "8000013084000a2a00000b01000000000088000142a0000141b0000143"
+            "b30001130d0101431201030000006b0101006c0101016d0101006e010100"
+            "6f0101007f011443532d3234000053e42e0000000a000000000000c0010100"
+            "c1010100c4010100c80103000168c90103000168f201022000f4010141"
+        )
+        dim = frame.replace(bytes.fromhex("c1010100"), bytes.fromhex("c1010101"))
+
+        self.assertTrue(decode_confirmed_state(frame).illumination)
+        self.assertFalse(decode_confirmed_state(dim).illumination)
+        self.assertEqual(decode_confirmed_state(dim).properties[0xC101], b"\x01")
 
     def test_presets_use_deterministic_priority_while_retaining_raw_conflicts(self) -> None:
         frame = bytes.fromhex(
@@ -259,6 +274,16 @@ class CommandEncodingTests(unittest.TestCase):
     def test_encodes_exact_power_frames_with_beep(self) -> None:
         self.assertEqual(encode_command(CommandIntent(power=True), beep=True).hex(), "a0080280000130d0000141")
         self.assertEqual(encode_command(CommandIntent(power=False), beep=True).hex(), "a0080280000131d0000141")
+
+    def test_encodes_illumination_with_raw_zero_for_public_on(self) -> None:
+        self.assertEqual(
+            encode_command(CommandIntent(illumination=True), beep=False).hex(),
+            "a00401c1010100",
+        )
+        self.assertEqual(
+            encode_command(CommandIntent(illumination=False), beep=False).hex(),
+            "a00401c1010101",
+        )
 
     def test_encodes_mode_request_as_vendor_compound_with_confirmed_temperature(self) -> None:
         self.assertEqual(

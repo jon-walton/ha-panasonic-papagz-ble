@@ -766,7 +766,10 @@ class ProtocolDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("address-one", serialized)
 
     async def test_command_diagnostics_include_every_intent_field(self) -> None:
-        transport = ControlGatt(initial_state=A1, confirmations=(A1,))
+        illumination_dim = A1.replace(
+            bytes.fromhex("c1010100"), bytes.fromhex("c1010101")
+        )
+        transport = ControlGatt(initial_state=A1, confirmations=(illumination_dim,))
         coordinator = PAPAGZCoordinator(
             None,
             "address-one",
@@ -801,7 +804,7 @@ class ProtocolDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
                 "a0390e"
                 "6f0101006e0101006d010100b3000113a0000141"
                 "f40101410d01014380000130b0000143f201022000"
-                "c4010100c10101006c010101d0000141"
+                "c4010100c10101016c010101d0000141"
             ),
         )
         confirmation = coordinator.last_command_confirmation
@@ -998,7 +1001,7 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(all(entity.device_info == entities[0].device_info for entity in entities))
         self.assertTrue(entities[0].is_on)
-        self.assertFalse(entities[1].is_on)
+        self.assertTrue(entities[1].is_on)
         self.assertTrue(entities[2].is_on)
         self.assertTrue(all(entity.available for entity in entities))
 
@@ -1105,13 +1108,13 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
             PAPAGZIlluminationSwitch,
         )
 
-        illumination_on = A1_OFF.replace(
+        illumination_dim = A1_OFF.replace(
             bytes.fromhex("c1010100"), bytes.fromhex("c1010101")
         )
         aux_off = A1.replace(bytes.fromhex("6c010101"), bytes.fromhex("6c010100"))
         cases = (
-            (PAPAGZIlluminationSwitch, "on", A1_OFF, illumination_on, 0xC101, True),
-            (PAPAGZIlluminationSwitch, "off", illumination_on, A1_OFF, 0xC101, False),
+            (PAPAGZIlluminationSwitch, "on", illumination_dim, A1_OFF, 0xC101, True),
+            (PAPAGZIlluminationSwitch, "off", A1_OFF, illumination_dim, 0xC101, False),
             (PAPAGZAuxHeatSwitch, "on", aux_off, A1, 0x6C01, True),
             (PAPAGZAuxHeatSwitch, "off", A1, aux_off, 0x6C01, False),
         )
@@ -1140,7 +1143,8 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
                     else:
                         await entity.async_turn_off()
 
-                    body = epc.to_bytes(2, "big") + bytes((1, int(requested)))
+                    raw_value = int(not requested) if epc == 0xC101 else int(requested)
+                    body = epc.to_bytes(2, "big") + bytes((1, raw_value))
                     if beep:
                         expected = bytes((0xA0, 8, 2)) + body + bytes.fromhex(
                             "d0000141"
@@ -1158,10 +1162,10 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
 
         initial = A1.replace(
             bytes.fromhex("f201022000"), bytes.fromhex("f201020000")
-        )
+        ).replace(bytes.fromhex("c1010100"), bytes.fromhex("c1010101"))
         confirmation = A1.replace(
             bytes.fromhex("b0000143"), bytes.fromhex("b0000142")
-        ).replace(bytes.fromhex("c1010100"), bytes.fromhex("c1010101"))
+        )
         transport = ControlGatt(initial_state=initial, confirmations=(confirmation,))
         coordinator = PAPAGZCoordinator(
             None,
@@ -1189,7 +1193,7 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
             transport.writes[0][1],
             bytes.fromhex(
                 "a01d07b300011380000130b0000142"
-                "f201022000c4010100c1010101d0000141"
+                "f201022000c4010100c1010100d0000141"
             ),
         )
         self.assertEqual(climate.hvac_mode, HVACMode.COOL)
@@ -1204,12 +1208,11 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
 
         confirmation = A1.replace(
             bytes.fromhex("b0000143"), bytes.fromhex("b0000145")
-        ).replace(bytes.fromhex("c4010100"), bytes.fromhex("c4010101")).replace(
+        ).replace(bytes.fromhex("c4010100"), bytes.fromhex("c4010101"))
+        initial = A1_OFF.replace(
             bytes.fromhex("c1010100"), bytes.fromhex("c1010101")
         )
-        transport = ControlGatt(
-            initial_state=A1_OFF, confirmations=(confirmation,)
-        )
+        transport = ControlGatt(initial_state=initial, confirmations=(confirmation,))
         coordinator = PAPAGZCoordinator(
             None,
             "address-one",
@@ -1233,7 +1236,7 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
             transport.writes[0][1],
             bytes.fromhex(
                 "a01906"
-                "80000130b0000145f201022000c4010101c1010101d0000141"
+                "80000130b0000145f201022000c4010101c1010100d0000141"
             ),
         )
         self.assertTrue(nanoe.is_on)
@@ -2030,6 +2033,12 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
                             (expected[0], expected[1] + 4, expected[2] + 1)
                         ) + expected[3:] + bytes.fromhex("d0000141")
                     self.assertEqual(transport.writes[0][1], expected)
+                    if name == "sleep_from_off":
+                        from custom_components.panasonic_papagz_ble.switch import (
+                            PAPAGZIlluminationSwitch,
+                        )
+
+                        self.assertFalse(PAPAGZIlluminationSwitch(coordinator).is_on)
 
     async def test_preset_and_temperature_share_the_coordinator_transaction(self) -> None:
         confirmation = A1.replace(
@@ -2067,6 +2076,33 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(entity.native_target_temperature, 21.0)
         self.assertEqual(entity.preset_mode, "boost")
+
+    async def test_sparse_heat_to_fan_confirmation_keeps_climate_available(self) -> None:
+        fan_only = A1.replace(
+            bytes.fromhex("b0000143"), bytes.fromhex("b0000145")
+        )
+        sparse_fan_only = without_epc(fan_only, 0x8000)
+        transport = ControlGatt(
+            initial_state=A1, confirmations=(sparse_fan_only, fan_only)
+        )
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(transport),
+                indication_timeout=0.01,
+            ),
+        )
+        await coordinator.async_refresh()
+        entity = PAPAGZClimate(coordinator)
+
+        await entity.async_set_hvac_mode(HVACMode.FAN_ONLY)
+
+        self.assertTrue(entity.available)
+        self.assertEqual(entity.hvac_mode, HVACMode.FAN_ONLY)
+        self.assertEqual(coordinator.last_command_confirmation.status, "confirmed")
 
     async def test_sleep_waits_for_matching_fan_and_illumination_readback(self) -> None:
         preset_only = A1.replace(
