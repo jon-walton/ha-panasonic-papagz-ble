@@ -54,11 +54,21 @@ After a deployment of code or `manifest.json`, restart Home Assistant. Then sele
 
 After a beep-option change, the entry can be reloaded in **Settings → Devices & services**; the options flow itself does not connect to Bluetooth. A reload is not sufficient after Python or manifest replacement because an already-running Home Assistant process retains the prior custom-integration code.
 
+## Hardware-test preconditions
+
+The initial hardware validation established that the PAPAGZ radio is a single-client surface. Before any live check:
+
+1. Keep the intended unit physically observable and identify it by DevID, not by the macOS/CoreBluetooth transport UUID.
+2. Close the WeChat mini program and avoid simultaneous Home Assistant, proxy, or other GATT clients. A competing client can make the unit disappear from discovery, refuse connection, or delay indications.
+3. Run a read-only probe before every write session. Confirm identity, current power, mode, and target temperature, and do not proceed when a value differs from the human's observation.
+4. Treat the flashing Wi-Fi configuration light as unrelated to the initial BLE-control success: after provisioning state is resolved, reads and writes were verified with that light off. If only one unit appears or connection attempts fail, first resolve current client/provisioning contention rather than inferring that the integration needs the flashing light.
+5. Use one guarded write per invocation. Check the physical display and audible beep after it; a matching A1 is protocol confirmation, not a substitute for physical observation. On disagreement, stop without replay or automatic restoration.
+
 ## Reversible live temperature check
 
-The live workflow is intentionally human-only and is not invoked by tests, deployment, or routine smoke automation.
+The live workflow is intentionally human-only and is not invoked by tests, deployment, `scripts/check`, or routine smoke automation.
 
-1. Ensure the intended air conditioner can be physically observed. Run a read-only pass from nearby Bluetooth:
+1. Ensure the preconditions above are met. Run a read-only pass from nearby Bluetooth:
 
    ```bash
    papagz-probe

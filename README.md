@@ -55,13 +55,13 @@ See [Local development and deployment](docs/local-development.md) for the nearby
 
 ## Development tests
 
-Run all offline behavior at the public protocol, fake-GATT, deployment-script, and probe CLI seams:
+Run the repository's complete offline gate at the public protocol, fake-GATT, deployment-script, and probe CLI seams:
 
 ```bash
-python3 -m unittest discover -s tests -v
+./scripts/check
 ```
 
-The suite checks outgoing command bytes, config-flow behavior, Home Assistant climate behavior, transaction failures, script configuration safety, and probe write guards. It never contacts real Bluetooth hardware.
+It verifies `uv.lock`, then runs all unit tests, Python compilation, JSON parsing, shell syntax checks, and `git diff --check`. The committed lockfile makes the optional `papagz-probe` tooling reproducible; Home Assistant still installs runtime requirements from the custom integration's `manifest.json`. The tests cover outgoing command bytes, config-flow behavior, Home Assistant climate behavior, transaction failures, script configuration safety, and probe write guards. They never contact real Bluetooth hardware.
 
 ## Live probe
 
