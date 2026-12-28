@@ -1167,14 +1167,25 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
         root = Path(__file__).parents[1]
         manifest = json.loads((root / "custom_components/panasonic_papagz_ble/manifest.json").read_text())
 
+        self.assertEqual(manifest["domain"], "panasonic_papagz_ble")
+        self.assertEqual(manifest["name"], "Panasonic PAPAGZ BLE")
+        self.assertEqual(manifest["integration_type"], "device")
         self.assertTrue(manifest["config_flow"])
+        self.assertEqual(manifest["dependencies"], ["bluetooth_adapters"])
+        self.assertEqual(manifest["requirements"], ["bleak-retry-connector>=3.5.0"])
+        self.assertEqual(manifest["codeowners"], ["@jon-walton"])
+        self.assertIn("/issues", manifest["issue_tracker"])
         self.assertTrue({rule["local_name"] for rule in manifest["bluetooth"]} >= {
             "PAPAGZ-CS*",
             "PAPAGZ-CZ*",
             "PAPAGZ#*",
         })
         self.assertTrue(all(rule["connectable"] for rule in manifest["bluetooth"]))
-        self.assertTrue((root / "hacs.json").is_file())
+        hacs = json.loads((root / "hacs.json").read_text())
+        self.assertFalse(hacs["content_in_root"])
+        self.assertTrue(hacs["render_readme"])
+        self.assertTrue((root / "custom_components/panasonic_papagz_ble/manifest.json").is_file())
+        self.assertTrue((root / "custom_components/panasonic_papagz_ble/strings.json").is_file())
 
 
 if __name__ == "__main__":

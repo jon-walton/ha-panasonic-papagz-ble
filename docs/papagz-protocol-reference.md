@@ -6,7 +6,7 @@ Evidence labels:
 
 - **Observed:** directly captured or checked on a live `CS-Y18KT10N` read-only session.
 - **Inferred:** reconstructed from the sanitized source analysis and consistent with observed frames, but not independently exercised for every value in ticket #2.
-- **Hardware verification:** deliberately left open because this ticket's probe is read-only and changes to the air conditioner are out of scope.
+- **Hardware verification:** deliberately open unless a maintainer completes the separately documented, explicitly human-authorized live workflow. Routine probing remains read-only and automated tests cannot perform it.
 
 ## BLE profile
 
@@ -118,4 +118,4 @@ A0 | TLV payload length | property count | TLV...
 
 Mode and temperature encode as a compound frame. A mode-only or temperature intent includes power-on. Temperature commands in the initial protocol layer accept whole degrees 16 through 30.
 
-**Hardware verification**: The effectiveness of omitting the `D000 01 41` buzzer suffix, and any discrepancy between raw `B300` readback and the physical display after a live command, are not claimed by ticket #2. The standalone probe never writes and has no write option.
+**Hardware verification**: The effectiveness of omitting the `D000 01 41` buzzer suffix, and any discrepancy between raw `B300` readback and the physical display after a live command, remain outside routine automated coverage. The standalone probe is read-only by default. Its temperature write path requires `--allow-live-write`, an exact `DevID`, and the original setpoint; rechecks those values on a fresh connection; performs one write only; and stops for a physical-display check. See `docs/local-development.md` before any live use.

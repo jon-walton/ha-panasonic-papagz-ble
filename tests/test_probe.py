@@ -3,8 +3,13 @@ import unittest
 from custom_components.panasonic_papagz_ble.probe import (
     INDICATE_CHARACTERISTIC_UUID,
     READ_CHARACTERISTIC_UUID,
+    WRITE_CHARACTERISTIC_UUID,
+    LiveWriteAuthorization,
+    ProbeWriteGuardError,
+    build_parser,
     discover_papagz,
     probe_air_conditioner,
+    write_temperature_air_conditioner,
 )
 
 
@@ -89,6 +94,14 @@ class FakeClient:
 
 
 class ProbeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cli_is_read_only_until_every_write_opt_in_is_present(self) -> None:
+        args = build_parser().parse_args([])
+
+        self.assertFalse(args.allow_live_write)
+        self.assertIsNone(args.write_temperature)
+        self.assertIsNone(args.confirm_target)
+        self.assertIsNone(args.confirm_original_temperature)
+
     async def test_reads_identity_capabilities_and_state_without_any_write(self) -> None:
         match = (await discover_papagz(FakeScanner(), timeout=1.0))[0]
         client = FakeClient()
@@ -109,6 +122,155 @@ class ProbeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.identity.dev_id, "B812DAFA44CC_0900_CS-Y18KT10N")
         self.assertEqual(result.capabilities.temperature_step, 1.0)
         self.assertEqual(result.state.target_temperature, 19.0)
+
+    async def test_live_write_requires_explicit_opt_in_before_connecting(self) -> None:
+        match = (await discover_papagz(FakeScanner(), timeout=1.0))[0]
+        original = await probe_air_conditioner(
+            match,
+            client_factory=lambda *_args, **_kwargs: FakeClient(),
+            indication_timeout=0.1,
+        )
+        client_factory_called = False
+
+        def client_factory(*_args: object, **_kwargs: object) -> FakeClient:
+            nonlocal client_factory_called
+            client_factory_called = True
+            return FakeClient()
+
+        with self.assertRaisesRegex(ProbeWriteGuardError, "--allow-live-write"):
+            await write_temperature_air_conditioner(
+                match,
+                original=original,
+                target_temperature=21,
+                authorization=LiveWriteAuthorization(
+                    allow_live_write=False,
+                    confirmed_target=original.identity.dev_id,
+                    confirmed_original_temperature=19,
+                ),
+                client_factory=client_factory,
+            )
+
+        self.assertFalse(client_factory_called)
+
+    async def test_live_write_rejects_target_or_original_disagreement_before_connecting(self) -> None:
+        match = (await discover_papagz(FakeScanner(), timeout=1.0))[0]
+        original = await probe_air_conditioner(
+            match,
+            client_factory=lambda *_args, **_kwargs: FakeClient(),
+            indication_timeout=0.1,
+        )
+        client_factory_called = False
+
+        def client_factory(*_args: object, **_kwargs: object) -> FakeClient:
+            nonlocal client_factory_called
+            client_factory_called = True
+            return FakeClient()
+
+        with self.assertRaisesRegex(ProbeWriteGuardError, "confirmed target"):
+            await write_temperature_air_conditioner(
+                match,
+                original=original,
+                target_temperature=21,
+                authorization=LiveWriteAuthorization(
+                    allow_live_write=True,
+                    confirmed_target="WRONG_TARGET",
+                    confirmed_original_temperature=19,
+                ),
+                client_factory=client_factory,
+            )
+        with self.assertRaisesRegex(ProbeWriteGuardError, "original temperature"):
+            await write_temperature_air_conditioner(
+                match,
+                original=original,
+                target_temperature=21,
+                authorization=LiveWriteAuthorization(
+                    allow_live_write=True,
+                    confirmed_target=original.identity.dev_id,
+                    confirmed_original_temperature=20,
+                ),
+                client_factory=client_factory,
+            )
+
+        self.assertFalse(client_factory_called)
+
+    async def test_explicitly_authorized_write_rechecks_live_original_before_one_write(self) -> None:
+        match = (await discover_papagz(FakeScanner(), timeout=1.0))[0]
+        original_client = FakeClient()
+        original = await probe_air_conditioner(
+            match,
+            client_factory=lambda *_args, **_kwargs: original_client,
+            indication_timeout=0.1,
+        )
+        write_client = FakeWriteClient()
+
+        result = await write_temperature_air_conditioner(
+            match,
+            original=original,
+            target_temperature=21,
+            authorization=LiveWriteAuthorization(
+                allow_live_write=True,
+                confirmed_target=original.identity.dev_id,
+                confirmed_original_temperature=19,
+            ),
+            client_factory=lambda *_args, **_kwargs: write_client,
+            indication_timeout=0.1,
+        )
+
+        self.assertEqual(
+            write_client.write_calls,
+            [(WRITE_CHARACTERISTIC_UUID, "a00c0380000130b3000115d0000141")],
+        )
+        self.assertEqual(result.state.target_temperature, 21.0)
+        self.assertTrue(write_client.disconnected)
+
+    async def test_changed_live_original_blocks_write_before_gatt_write(self) -> None:
+        match = (await discover_papagz(FakeScanner(), timeout=1.0))[0]
+        original = await probe_air_conditioner(
+            match,
+            client_factory=lambda *_args, **_kwargs: FakeClient(),
+            indication_timeout=0.1,
+        )
+        changed_client = FakeWriteClient(initial_temperature=20)
+
+        with self.assertRaisesRegex(ProbeWriteGuardError, "live original temperature changed"):
+            await write_temperature_air_conditioner(
+                match,
+                original=original,
+                target_temperature=21,
+                authorization=LiveWriteAuthorization(
+                    allow_live_write=True,
+                    confirmed_target=original.identity.dev_id,
+                    confirmed_original_temperature=19,
+                ),
+                client_factory=lambda *_args, **_kwargs: changed_client,
+                indication_timeout=0.1,
+            )
+
+        self.assertEqual(changed_client.write_calls, [])
+        self.assertTrue(changed_client.disconnected)
+
+
+class FakeWriteClient(FakeClient):
+    def __init__(self, *, initial_temperature: int = 19) -> None:
+        super().__init__()
+        self.initial_temperature = initial_temperature
+
+    async def read_gatt_char(self, uuid: str) -> bytes:
+        self.read_uuid = uuid
+        assert self.callback is not None
+        self.callback(None, bytearray(B1))
+        state = A1.replace(
+            bytes.fromhex("b3000113"),
+            bytes.fromhex(f"b30001{self.initial_temperature:02x}"),
+        )
+        self.callback(None, bytearray(state))
+        return b"0,83,228,46,0,0"
+
+    async def write_gatt_char(self, uuid: str, data: bytes, *, response: bool) -> None:
+        self.write_calls.append((uuid, bytes(data).hex()))
+        assert self.callback is not None
+        changed = A1.replace(bytes.fromhex("b3000113"), bytes.fromhex("b3000115"))
+        self.callback(None, bytearray(changed))
 
 
 if __name__ == "__main__":
