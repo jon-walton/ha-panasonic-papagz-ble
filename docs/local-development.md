@@ -1,0 +1,88 @@
+# Local development and deployment
+
+## Deployment source of truth
+
+The Home Assistant host receives only `custom_components/panasonic_papagz_ble/`. The repository, tests, `.env`, protocol documents, and scripts remain on the private development Mac.
+
+```text
+private checkout                              Home Assistant config
+custom_components/panasonic_papagz_ble/  ->  <HA_CONFIG_DIR>/custom_components/
+                                                                    panasonic_papagz_ble/
+```
+
+## Configure private SSH deployment
+
+Copy the committed empty template and fill every value:
+
+```bash
+cp .env.example .env
+```
+
+```dotenv
+HA_HOST=home-assistant-ssh-alias
+HA_USER=existing-ssh-user
+HA_CONFIG_DIR=/config
+```
+
+`.env` is gitignored. Do not put passwords, private keys, or long-lived tokens in it. Set up and test the host and user through the Mac's existing SSH keys and `~/.ssh/config` before deployment.
+
+The deployment script deliberately has no default host, user, or config directory. It ignores inherited values for these three variables, validates the local file, and passes `BatchMode=yes` plus strict host-key checking to SSH. A missing key, unknown or changed host key, unreachable host, or bad permissions therefore fails; the script does not fall back to a committed address or prompt for a password.
+
+Deploy from any working directory inside or outside the checkout:
+
+```bash
+/path/to/checkout/scripts/deploy-to-home-assistant.sh
+```
+
+The first SSH command creates only the configured custom-components parent. Rsync then synchronizes only the PAPAGZ integration with `--delete`; no repository-level or Home Assistant configuration files are transferred.
+
+## Private Mac workflow: nearby and later remote
+
+### Nearby development
+
+While the Mac is near the Home Assistant Raspberry Pi, use a local SSH-config alias (for example an mDNS-backed alias) in `HA_HOST`. Pull the intended checkout commit, run the offline tests, deploy the integration, and fully restart Home Assistant when integration code or metadata changed. BLE probing from the Mac is useful only for nearby hardware inspection and is not part of the production integration's dependency path.
+
+### Later remote access
+
+The Mac may move elsewhere. Keep the same private checkout and `.env`, but set `HA_HOST` to an existing SSH alias that reaches the Pi through the user's approved private network or VPN arrangement. No public Home Assistant port, embedded password, or portable credential is added to the repository. The same checked command works; the integration continues to use the Pi's Home Assistant Bluetooth environment, not the Mac.
+
+When the remote route is unavailable, deployment fails closed. Do not replace the validated host with an ad-hoc fallback address in the committed files.
+
+## Home Assistant activation
+
+After a deployment of code or `manifest.json`, restart Home Assistant. Then select **Settings → Devices & services**, add **Panasonic PAPAGZ BLE**, and choose the discovered unit. The config flow uses the DevID obtained from `0xB1`, not the platform BLE address, as the stable identity.
+
+After a beep-option change, the entry can be reloaded in **Settings → Devices & services**; the options flow itself does not connect to Bluetooth. A reload is not sufficient after Python or manifest replacement because an already-running Home Assistant process retains the prior custom-integration code.
+
+## Reversible live temperature check
+
+The live workflow is intentionally human-only and is not invoked by tests, deployment, or routine smoke automation.
+
+1. Ensure the intended air conditioner can be physically observed. Run a read-only pass from nearby Bluetooth:
+
+   ```bash
+   papagz-probe
+   ```
+
+   No write occurs without `--write-temperature`.
+
+2. Record the printed `identity.dev_id`, `confirmed_state.target_temperature`, selected transport address, and the value shown on the physical display. Do not proceed if those observations are not attributable to the intended unit.
+
+3. If a single temperature test is deliberately authorized, invoke a new process with all guards:
+
+   ```bash
+   papagz-probe \
+     --address 'transport-address-from-read' \
+     --allow-live-write \
+     --write-temperature 21 \
+     --confirm-target 'exact-DevID-from-read' \
+     --confirm-original-temperature 19
+   ```
+
+   The command first performs a read-only inspection, prints a checkpoint containing the original setpoint and a restoration command, reconnects, and rechecks the exact DevID and original setpoint before making one write. A changed DevID or original setpoint aborts before `0xB006` is written. The write has no automatic retry or replay.
+
+4. Wait for the command's matching `0xA1` output, then compare the raw confirmed target with the physical display. This is a mandatory stop point. If the display and readback disagree, stop for diagnosis and make no further writes. Do not turn the disagreement into an unattended restore loop.
+
+5. If the observations agree and the test is complete, explicitly run the restoration command printed by the checkpoint after updating any changed transport address if necessary. That restoration is a separate human-invoked, guarded write; the user re-confirms the currently observed original setpoint. Do not run it automatically from a shell trap, test, timer, or deployment script.
+
+The probe is expected to leave the tested setpoint at the user-confirmed value only when the restoration command is manually invoked and confirmed. The command output preserves both the original value and inverse command for that decision.
