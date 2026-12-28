@@ -8,6 +8,14 @@ This context covers local Home Assistant control of mainland-China Panasonic air
 An indoor wall unit controlled over the PAPAGZ BLE protocol. `CS-Y18KT10N` is the initially verified model, while other models may expose overlapping or different capabilities.
 _Avoid_: device, AC, endpoint
 
+**DevID**:
+The air conditioner's stable protocol identity, containing its hardware MAC, category, and model. A DevID is obtained by connecting to the air conditioner and receiving its identity indication; it is not taken from the advertisement or from the host operating system's Bluetooth address format.
+_Avoid_: BLE address, local name
+
+**BLE address**:
+The transport locator Home Assistant uses to reconnect to an air conditioner through its current Bluetooth environment. It is distinct from the DevID and may be platform-specific.
+_Avoid_: device identity, unique ID
+
 **BLE capability set**:
 The six-integer value returned by the unit that declares supported controls and their model-specific encoding. Entity availability must be derived from this set rather than assumed from the air-conditioner model name alone.
 _Avoid_: feature mask, model capabilities
