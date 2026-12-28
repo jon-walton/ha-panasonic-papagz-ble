@@ -10,6 +10,41 @@
               "sleep": "Sleep",
               "moist_cool": "Comfort Cool"
             }
+          },
+          "fan_mode": {
+            "state": {
+              "auto": "Auto",
+              "quiet": "Quiet",
+              "low": "Low",
+              "medium": "Medium",
+              "high": "High",
+              "turbo": "Turbo"
+            }
+          },
+          "swing_mode": {
+            "state": {
+              "auto": "Auto",
+              "swing": "Swing",
+              "pos_1": "Position 1",
+              "pos_2": "Position 2",
+              "pos_3": "Position 3",
+              "pos_4": "Position 4",
+              "pos_5": "Position 5",
+              "stop": "Stop"
+            }
+          },
+          "swing_horizontal_mode": {
+            "state": {
+              "auto": "Auto",
+              "swing": "Swing",
+              "center": "Center",
+              "far_left": "Far left",
+              "mid_left": "Mid left",
+              "mid_right": "Mid right",
+              "far_right": "Far right",
+              "wide": "Wide",
+              "stop": "Stop"
+            }
           }
         }
       }
