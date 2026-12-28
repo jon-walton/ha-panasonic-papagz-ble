@@ -779,6 +779,42 @@ class PapagzClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(silent_write.writes), 1)
         self.assertTrue(readback.disconnected)
 
+    async def test_post_write_readback_retries_transient_not_connected_without_replaying_write(
+        self,
+    ) -> None:
+        aux_off_16prop = to_16_prop_a1(
+            A1.replace(bytes.fromhex("6c010101"), bytes.fromhex("6c010100"))
+        )
+        aux_off_full = A1.replace(bytes.fromhex("6c010101"), bytes.fromhex("6c010100"))
+        write_transport = CommandGattTransport(
+            initial_state=A1, confirmation=aux_off_16prop
+        )
+
+        class NotConnectedReadbackGatt(FakeGattTransport):
+            async def start_notify(self, char_uuid: str, callback) -> None:
+                raise RuntimeError("[org.bluez.Error.NotConnected] Not Connected")
+
+        flaky_readback = NotConnectedReadbackGatt(frames=(B1, aux_off_full))
+        good_readback = FakeGattTransport(frames=(B1, aux_off_full))
+        transports = iter((write_transport, flaky_readback, good_readback))
+        client = PapagzClient(
+            address="route-address",
+            ble_device=object(),
+            connector=lambda *_args, **_kwargs: _resolved(next(transports)),
+            indication_timeout=0.05,
+        )
+
+        state = await client.async_write_command(
+            bytes.fromhex("a00802800001306c010100"),
+            expected=CommandIntent(power=True, mode=HvacMode.HEAT, aux_heat=False),
+            readback_epcs=frozenset({0x6C01}),
+        )
+
+        self.assertIs(state.aux_heat, False)
+        self.assertEqual(len(write_transport.writes), 1)
+        self.assertTrue(flaky_readback.disconnected)
+        self.assertTrue(good_readback.disconnected)
+
 
 async def _resolved(value):
     return value

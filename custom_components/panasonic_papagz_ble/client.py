@@ -488,16 +488,29 @@ class PapagzClient:
                 await self._cleanup_transport(transport, notify_started=notify_started)
                 transport = None
                 notify_started = False
-                try:
-                    snapshot = await self._async_read_snapshot_unlocked(
-                        expected_identity=expected_identity
-                    )
-                except (MissingIdentityError, MissingStateError, ProtocolError) as exc:
-                    raise UnconfirmedWriteError(
-                        f"the fresh-connection 0xB008 readback failed: {exc}"
-                    ) from exc
-                except GattTransportError as exc:
-                    raise GattTransportError(str(exc), write_attempted=True) from exc
+                snapshot: AirConditionerSnapshot | None = None
+                for readback_attempt in range(self._command_setup_attempts):
+                    try:
+                        snapshot = await self._async_read_snapshot_unlocked(
+                            expected_identity=expected_identity,
+                            context="0xB008 readback",
+                        )
+                        break
+                    except (MissingIdentityError, MissingStateError, ProtocolError) as exc:
+                        raise UnconfirmedWriteError(
+                            f"the fresh-connection 0xB008 readback failed: {exc}"
+                        ) from exc
+                    except GattTransportError as exc:
+                        if readback_attempt + 1 < self._command_setup_attempts:
+                            _LOGGER.warning(
+                                "PAPAGZ 0xB008 readback failed for %s; retrying once: %s",
+                                self.address,
+                                exc,
+                            )
+                            await asyncio.sleep(0.25)
+                            continue
+                        raise GattTransportError(str(exc), write_attempted=True) from exc
+                assert snapshot is not None
 
                 allow_after_readback = frozenset({0x6C01, 0xC101}) - readback_epcs
                 missing_after_readback = readback_epcs - set(snapshot.state.properties)
@@ -535,6 +548,7 @@ class PapagzClient:
         *,
         ble_device: Any | None = None,
         expected_identity: Identity | None = None,
+        context: str = "poll",
     ) -> AirConditionerSnapshot:
         """Subscribe, trigger, and return one complete confirmed snapshot."""
 
@@ -547,12 +561,13 @@ class PapagzClient:
             raise
         except Exception as exc:
             _LOGGER.warning(
-                "PAPAGZ GATT failure for %s during poll setup: %s",
+                "PAPAGZ GATT failure for %s during %s setup: %s",
                 self.address,
+                context,
                 exc,
             )
             raise GattTransportError(
-                f"PAPAGZ GATT poll failed for {self.address}: {exc}"
+                f"PAPAGZ GATT {context} failed for {self.address}: {exc}"
             ) from exc
 
         try:
