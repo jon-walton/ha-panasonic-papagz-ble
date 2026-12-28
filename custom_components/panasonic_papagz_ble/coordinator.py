@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 from dataclasses import dataclass, replace
 from datetime import timedelta
 from enum import StrEnum
@@ -31,6 +32,7 @@ from .protocol import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+MAX_SEEN_PROTOCOL_VALUES = 256
 
 
 class CommandValidationError(ValueError):
@@ -135,7 +137,7 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
         self._command_coalesce_delay = command_coalesce_delay
         self._beep_on_command = beep_on_command
         self._protocol_diagnostics_enabled = protocol_diagnostics_enabled
-        self._seen_protocol_values: set[tuple[int, bytes]] = set()
+        self._seen_protocol_values: OrderedDict[tuple[int, bytes], None] = OrderedDict()
         self._last_command_confirmation: CommandConfirmation | None = None
         self.identity = expected_identity
         self._expected_identity = expected_identity
@@ -148,6 +150,7 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
         self._pending_confirmation: CommandIntent | None = None
         self._latest_confirmed_snapshot: AirConditionerSnapshot | None = None
         self.initial_refresh_task: asyncio.Task[None] | None = None
+        self._deferred_entity_unsubscribers: list[Callable[[], None]] = []
 
     @property
     def available(self) -> bool:
@@ -191,8 +194,11 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
         for epc, value in snapshot.state.properties.items():
             observation = (epc, value)
             if observation in self._seen_protocol_values:
+                self._seen_protocol_values.move_to_end(observation)
                 continue
-            self._seen_protocol_values.add(observation)
+            self._seen_protocol_values[observation] = None
+            while len(self._seen_protocol_values) > MAX_SEEN_PROTOCOL_VALUES:
+                self._seen_protocol_values.popitem(last=False)
             _LOGGER.debug(
                 "PAPAGZ protocol diagnostics for entry %s observed novel EPC 0x%04X=%s",
                 entry_id,
@@ -393,12 +399,62 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
             async with self._command_patch_lock:
                 if not waiters:
                     waiters = self._pending_command_waiters
+                self._pending_intent = CommandIntent()
                 self._pending_command_waiters = []
                 self._command_flush_task = None
             for waiter in waiters:
                 if not waiter.done():
                     waiter.cancel()
             raise
+
+    async def async_shutdown(self) -> None:
+        """Stop refresh timers, background tasks, and pending coalesced intents."""
+
+        super_shutdown = getattr(super(), "async_shutdown", None)
+        if callable(super_shutdown):
+            await super_shutdown()
+
+        tasks_to_cancel: list[asyncio.Task[Any]] = []
+        for task in (
+            self.initial_refresh_task,
+            self._command_flush_task,
+            self._rescan_task,
+        ):
+            if task is not None and not task.done():
+                task.cancel()
+                tasks_to_cancel.append(task)
+
+        for task in tasks_to_cancel:
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+        async with self._command_patch_lock:
+            waiters = self._pending_command_waiters
+            self._pending_intent = CommandIntent()
+            self._pending_command_waiters = []
+            self._command_flush_task = None
+        for waiter in waiters:
+            if not waiter.done():
+                waiter.cancel()
+        self._rescan_task = None
+        for remove_listener in list(self._deferred_entity_unsubscribers):
+            remove_listener()
+        self._deferred_entity_unsubscribers.clear()
+
+    def register_deferred_listener(
+        self, remove_listener: Callable[[], None]
+    ) -> Callable[[], None]:
+        """Track a deferred-entity listener so shutdown can unregister it."""
+
+        def remove() -> None:
+            if remove in self._deferred_entity_unsubscribers:
+                self._deferred_entity_unsubscribers.remove(remove)
+            remove_listener()
+
+        self._deferred_entity_unsubscribers.append(remove)
+        return remove
 
     async def async_rescan(self) -> None:
         """Coalesce manual reconnect requests onto one read-only rescan."""

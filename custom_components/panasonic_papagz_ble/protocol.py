@@ -1465,6 +1465,22 @@ def plan_command(
     )
 
 
+def parse_dev_id(dev_id: str) -> Identity:
+    """Parse a canonical PAPAGZ DevID into an Identity."""
+
+    match = _DEVID_PATTERN.fullmatch(dev_id)
+    if match is None:
+        raise MalformedFrameError(f"B1 DevID has an unsupported format: {dev_id!r}")
+    raw_mac = match.group("mac")
+    mac = ":".join(raw_mac[index : index + 2] for index in range(0, 12, 2))
+    return Identity(
+        dev_id=dev_id,
+        mac=mac,
+        category=match.group("category"),
+        model=match.group("model"),
+    )
+
+
 def decode_identity(frame: bytes | bytearray | memoryview) -> Identity:
     """Decode a complete identity (``0xB1``) indication."""
 
@@ -1482,15 +1498,4 @@ def decode_identity(frame: bytes | bytearray | memoryview) -> Identity:
         raise MalformedFrameError("B1 payload is not valid JSON") from exc
     if not isinstance(document, dict) or not isinstance(document.get("DevID"), str):
         raise MalformedFrameError("B1 payload must contain a string DevID")
-    dev_id = document["DevID"]
-    match = _DEVID_PATTERN.fullmatch(dev_id)
-    if match is None:
-        raise MalformedFrameError(f"B1 DevID has an unsupported format: {dev_id!r}")
-    raw_mac = match.group("mac")
-    mac = ":".join(raw_mac[index : index + 2] for index in range(0, 12, 2))
-    return Identity(
-        dev_id=dev_id,
-        mac=mac,
-        category=match.group("category"),
-        model=match.group("model"),
-    )
+    return parse_dev_id(document["DevID"])

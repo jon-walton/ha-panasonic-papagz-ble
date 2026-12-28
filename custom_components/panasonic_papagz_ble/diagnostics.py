@@ -125,5 +125,17 @@ async def async_get_config_entry_diagnostics(
     ):
         return {"protocol_diagnostics": {"enabled": False}}
 
-    coordinator = hass.data[DOMAIN][entry.entry_id]
+    coordinator = hass.data.get(DOMAIN, {}).get(entry.entry_id)
+    if coordinator is None:
+        return {
+            "protocol_diagnostics": {
+                "enabled": True,
+                "coordinator_available": False,
+                "latest_capabilities": None,
+                "parsed_confirmed_state": None,
+                "known_epcs": {},
+                "unknown_epcs": {},
+                "command_confirmation": None,
+            }
+        }
     return {"protocol_diagnostics": protocol_diagnostics_payload(coordinator)}

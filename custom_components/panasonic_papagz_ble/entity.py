@@ -74,3 +74,6 @@ def add_entities_once_when_ready(
     add_when_ready()
     if not added:
         remove_listener = coordinator.async_add_listener(add_when_ready)
+        register = getattr(coordinator, "register_deferred_listener", None)
+        if callable(register):
+            remove_listener = register(remove_listener)

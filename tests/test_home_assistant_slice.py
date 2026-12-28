@@ -16,6 +16,10 @@ class FakeDataUpdateCoordinator:
         self.data = None
         self.update_interval = kwargs.get("update_interval")
         self._listeners = []
+        self.shutdown_called = False
+
+    async def async_shutdown(self) -> None:
+        self.shutdown_called = True
 
     async def async_refresh(self) -> None:
         self.data = await self._async_update_data()
@@ -198,12 +202,8 @@ if "homeassistant" not in sys.modules:
             return {"type": "abort", "reason": reason}
 
     class FakeOptionsFlow:
-        def __init__(self, config_entry) -> None:
-            self._config_entry = config_entry
-
-        @property
-        def config_entry(self):
-            return self._config_entry
+        def __init__(self) -> None:
+            self.config_entry = None
 
         def async_show_form(self, *, step_id, data_schema):
             return {
@@ -220,6 +220,9 @@ if "homeassistant" not in sys.modules:
     modules["homeassistant.config_entries"].ConfigEntry = object
     modules["homeassistant.core"].HomeAssistant = object
     modules["homeassistant.exceptions"].ConfigEntryNotReady = RuntimeError
+    modules["homeassistant.exceptions"].ConfigEntryError = type(
+        "ConfigEntryError", (RuntimeError,), {}
+    )
     modules["homeassistant.exceptions"].HomeAssistantError = type(
         "HomeAssistantError", (RuntimeError,), {}
     )
@@ -263,6 +266,7 @@ if "homeassistant" not in sys.modules:
 from custom_components.panasonic_papagz_ble import (  # noqa: E402
     async_migrate_entry,
     async_setup_entry,
+    async_unload_entry,
 )
 from custom_components.panasonic_papagz_ble.client import PapagzClient  # noqa: E402
 from custom_components.panasonic_papagz_ble.config_flow import (  # noqa: E402
@@ -645,9 +649,136 @@ class ConfigFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(entry.version, 3)
         self.assertEqual(len(config_entries.updated), 1)
 
+    async def test_migration_avoids_redundant_updates_and_backfills_legacy_entries(self) -> None:
+        class FakeConfigEntries:
+            def __init__(self) -> None:
+                self.updated = []
+
+            def async_update_entry(self, entry, **kwargs) -> None:
+                self.updated.append((entry, kwargs))
+                if "data" in kwargs:
+                    entry.data = kwargs["data"]
+                if "options" in kwargs:
+                    entry.options = kwargs["options"]
+                if "version" in kwargs:
+                    entry.version = kwargs["version"]
+
+        config_entries = FakeConfigEntries()
+        current_entry = SimpleNamespace(
+            version=3,
+            unique_id="AABBCCDDEEFF_0A01_CS-Z25XKR",
+            data={
+                "address": "addr",
+                "dev_id": "AABBCCDDEEFF_0A01_CS-Z25XKR",
+                "mac": "AA:BB:CC:DD:EE:FF",
+                "category": "0A01",
+                "model": "CS-Z25XKR",
+            },
+            options={"beep_on_command": False, "protocol_diagnostics": True},
+        )
+        self.assertTrue(
+            await async_migrate_entry(
+                SimpleNamespace(config_entries=config_entries), current_entry
+            )
+        )
+        self.assertEqual(config_entries.updated, [])
+
+        legacy_entry = SimpleNamespace(
+            version=1,
+            unique_id="AABBCCDDEEFF_0A01_CS-Z25XKR",
+            data={"address": "addr"},
+            options={},
+        )
+        self.assertTrue(
+            await async_migrate_entry(
+                SimpleNamespace(config_entries=config_entries), legacy_entry
+            )
+        )
+        self.assertEqual(len(config_entries.updated), 1)
+        self.assertEqual(legacy_entry.version, 3)
+        self.assertEqual(
+            legacy_entry.data,
+            {
+                "address": "addr",
+                "dev_id": "AABBCCDDEEFF_0A01_CS-Z25XKR",
+                "mac": "AA:BB:CC:DD:EE:FF",
+                "category": "0A01",
+                "model": "CS-Z25XKR",
+            },
+        )
+        self.assertEqual(
+            legacy_entry.options,
+            {"beep_on_command": True, "protocol_diagnostics": False},
+        )
+
+    async def test_setup_entry_parses_non_0900_category_and_rejects_missing_identity_with_config_entry_error(
+        self,
+    ) -> None:
+        from homeassistant.exceptions import ConfigEntryError
+
+        class RecordingCoordinator:
+            def __init__(self, *_args, **kwargs) -> None:
+                self.identity = kwargs["expected_identity"]
+                self.data = None
+
+            async def async_refresh(self) -> None:
+                return None
+
+        class FakeConfigEntries:
+            async def async_forward_entry_setups(self, _entry, _platforms) -> None:
+                return None
+
+        hass = SimpleNamespace(
+            data={},
+            config_entries=FakeConfigEntries(),
+            async_create_task=lambda coroutine: asyncio.create_task(coroutine),
+        )
+        entry = SimpleNamespace(
+            entry_id="entry-non-0900",
+            unique_id="AABBCCDDEEFF_0A01_CS-Z25XKR",
+            data={"address": "address-one"},
+            options={},
+        )
+        with patch(
+            "custom_components.panasonic_papagz_ble.coordinator.PAPAGZCoordinator",
+            RecordingCoordinator,
+        ):
+            self.assertTrue(await async_setup_entry(hass, entry))
+        coordinator = hass.data["panasonic_papagz_ble"]["entry-non-0900"]
+        self.assertEqual(
+            coordinator.identity,
+            Identity(
+                dev_id="AABBCCDDEEFF_0A01_CS-Z25XKR",
+                mac="AA:BB:CC:DD:EE:FF",
+                category="0A01",
+                model="CS-Z25XKR",
+            ),
+        )
+        await coordinator.initial_refresh_task
+
+        missing_identity_entry = SimpleNamespace(
+            entry_id="entry-missing",
+            unique_id=None,
+            data={"address": "address-one"},
+            options={},
+        )
+        with self.assertRaises(ConfigEntryError):
+            await async_setup_entry(hass, missing_identity_entry)
+
+        invalid_identity_entry = SimpleNamespace(
+            entry_id="entry-invalid",
+            unique_id="not-a-valid-devid",
+            data={"address": "address-one"},
+            options={},
+        )
+        with self.assertRaises(ConfigEntryError):
+            await async_setup_entry(hass, invalid_identity_entry)
+
     async def test_options_flow_starts_on_and_saves_edits_without_gatt(self) -> None:
         entry = SimpleNamespace(options={"beep_on_command": True})
         flow = PAPAGZConfigFlow.async_get_options_flow(entry)
+        self.assertIsNone(flow.config_entry)
+        flow.config_entry = entry
 
         form = await flow.async_step_init()
 
@@ -723,6 +854,120 @@ class ConfigFlowTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertFalse(coordinator.initial_refresh_task.done())
         coordinator.initial_refresh_task.cancel()
+
+    async def test_unload_entry_shuts_down_coordinator_tasks_and_resets_coalesced_intent(self) -> None:
+        never_finishes = asyncio.Event()
+
+        async def blocked_discovery():
+            await never_finishes.wait()
+            if False:
+                yield None
+
+        coordinator = PAPAGZCoordinator(
+            SimpleNamespace(),
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(DiscoveryGatt((B1, A1))),
+                indication_timeout=0.01,
+            ),
+            command_coalesce_delay=1.0,
+            expected_identity=Identity(
+                dev_id="B812DAFA44CC_0900_CS-Y18KT10N",
+                mac="B8:12:DA:FA:44:CC",
+                category="0900",
+                model="CS-Y18KT10N",
+            ),
+            config_entry=SimpleNamespace(entry_id="entry-one", data={}),
+            discovery_factory=blocked_discovery,
+        )
+        coordinator.initial_refresh_task = asyncio.create_task(never_finishes.wait())
+        write_task = asyncio.create_task(
+            coordinator.async_write_command(CommandIntent(power=True))
+        )
+        rescan_task = asyncio.create_task(coordinator.async_rescan())
+        await asyncio.sleep(0)
+
+        class FakeConfigEntries:
+            async def async_unload_platforms(self, _entry, _platforms) -> bool:
+                return True
+
+        entry = SimpleNamespace(entry_id="entry-one")
+        hass = SimpleNamespace(
+            data={"panasonic_papagz_ble": {"entry-one": coordinator}},
+            config_entries=FakeConfigEntries(),
+        )
+
+        unloaded = await async_unload_entry(hass, entry)
+
+        self.assertTrue(unloaded)
+        self.assertTrue(coordinator.shutdown_called)
+        self.assertNotIn("entry-one", hass.data["panasonic_papagz_ble"])
+        self.assertTrue(coordinator.initial_refresh_task.cancelled())
+        self.assertIsNone(coordinator._command_flush_task)
+        self.assertIsNone(coordinator._rescan_task)
+        self.assertEqual(coordinator._pending_intent, CommandIntent())
+        with self.assertRaises(asyncio.CancelledError):
+            await write_task
+        with self.assertRaises(asyncio.CancelledError):
+            await rescan_task
+
+    async def test_unload_entry_unregisters_deferred_entity_listeners(self) -> None:
+        coordinator = PAPAGZCoordinator(
+            SimpleNamespace(),
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(DiscoveryGatt((B1, A1))),
+                indication_timeout=0.01,
+            ),
+            expected_identity=Identity(
+                dev_id="B812DAFA44CC_0900_CS-Y18KT10N",
+                mac="B8:12:DA:FA:44:CC",
+                category="0900",
+                model="CS-Y18KT10N",
+            ),
+        )
+        added_entities = []
+        entry = SimpleNamespace(entry_id="entry-one")
+        hass = SimpleNamespace(
+            data={"panasonic_papagz_ble": {"entry-one": coordinator}},
+            config_entries=SimpleNamespace(
+                async_unload_platforms=lambda _entry, _platforms: _resolved(True)
+            ),
+        )
+        await async_setup_diagnostic_sensors(hass, entry, added_entities.extend)
+        self.assertEqual(len(coordinator._listeners), 1)
+
+        unloaded = await async_unload_entry(hass, entry)
+
+        self.assertTrue(unloaded)
+        self.assertEqual(coordinator._listeners, [])
+
+    async def test_unload_entry_tolerates_incomplete_setup_state(self) -> None:
+        entry = SimpleNamespace(entry_id="missing-entry")
+        hass = SimpleNamespace(
+            data={},
+            config_entries=SimpleNamespace(
+                async_unload_platforms=lambda _entry, _platforms: _resolved(True)
+            ),
+        )
+
+        self.assertTrue(await async_unload_entry(hass, entry))
+
+        coordinator = PAPAGZCoordinator(
+            SimpleNamespace(),
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(DiscoveryGatt((B1, A1))),
+                indication_timeout=0.01,
+            ),
+        )
+        await coordinator.async_shutdown()
 
     async def test_nonconnectable_discovery_is_rejected_before_gatt(self) -> None:
         flow = PAPAGZConfigFlow()
@@ -1080,6 +1325,53 @@ class ProtocolDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
         messages = " ".join(str(call) for call in debug.call_args_list)
         self.assertIn("novel EPC", messages)
         self.assertNotIn("private-ble-address", messages)
+
+    async def test_enabled_diagnostics_guard_against_missing_coordinator_on_failed_setup(
+        self,
+    ) -> None:
+        entry = SimpleNamespace(
+            entry_id="failed-entry",
+            options={"protocol_diagnostics": True},
+        )
+        for hass in (
+            SimpleNamespace(data={}),
+            SimpleNamespace(data={"panasonic_papagz_ble": {}}),
+        ):
+            result = await async_get_config_entry_diagnostics(hass, entry)
+            protocol = result["protocol_diagnostics"]
+            self.assertTrue(protocol["enabled"])
+            self.assertFalse(protocol["coordinator_available"])
+            self.assertIsNone(protocol["latest_capabilities"])
+            self.assertIsNone(protocol["parsed_confirmed_state"])
+            self.assertEqual(protocol["known_epcs"], {})
+            self.assertEqual(protocol["unknown_epcs"], {})
+            self.assertIsNone(protocol["command_confirmation"])
+
+    async def test_novel_epc_cache_is_bounded_for_ticking_properties(self) -> None:
+        frames = [
+            bytes((0xA1, len(A1[3:] + bytes.fromhex(f"fefe02{index:04x}")), A1[2] + 1))
+            + A1[3:]
+            + bytes.fromhex(f"fefe02{index:04x}")
+            for index in range(300)
+        ]
+        transports = iter(DiscoveryGatt((B1, frame)) for frame in frames)
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(next(transports)),
+                indication_timeout=0.01,
+            ),
+            protocol_diagnostics_enabled=True,
+        )
+
+        with patch("custom_components.panasonic_papagz_ble.coordinator._LOGGER.debug"):
+            for _ in range(300):
+                await coordinator.async_refresh()
+
+        self.assertLessEqual(len(coordinator._seen_protocol_values), 256)
 
 
 class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
@@ -2839,6 +3131,7 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
 
             calls_before_edit = connector_calls
             options_flow = PAPAGZConfigFlow.async_get_options_flow(first_entry)
+            options_flow.config_entry = first_entry
             options_result = await options_flow.async_step_init(
                 {"beep_on_command": False, "protocol_diagnostics": True}
             )
@@ -4265,7 +4558,7 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(manifest["name"], "Panasonic PAPAGZ BLE")
         self.assertEqual(manifest["integration_type"], "device")
         self.assertTrue(manifest["config_flow"])
-        self.assertEqual(manifest["dependencies"], ["bluetooth_adapters"])
+        self.assertEqual(manifest["dependencies"], ["bluetooth", "bluetooth_adapters"])
         self.assertEqual(manifest["requirements"], ["bleak-retry-connector>=3.5.0"])
         self.assertEqual(manifest["codeowners"], ["@jon-walton"])
         self.assertIn("/issues", manifest["issue_tracker"])
@@ -4311,6 +4604,31 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
                     translation_document["entity"]["sensor"][key]["name"],
                     expected_diagnostics[key],
                 )
+            state_attributes = translation_document["entity"]["climate"]["papagz"][
+                "state_attributes"
+            ]
+            self.assertEqual(
+                set(state_attributes["fan_mode"]["state"].keys()),
+                {"auto", "quiet", "low", "medium", "high", "turbo"},
+            )
+            self.assertEqual(
+                set(state_attributes["swing_mode"]["state"].keys()),
+                {"auto", "swing", "pos_1", "pos_2", "pos_3", "pos_4", "pos_5", "stop"},
+            )
+            self.assertEqual(
+                set(state_attributes["swing_horizontal_mode"]["state"].keys()),
+                {
+                    "auto",
+                    "swing",
+                    "center",
+                    "far_left",
+                    "mid_left",
+                    "mid_right",
+                    "far_right",
+                    "wide",
+                    "stop",
+                },
+            )
         friendly_label = "Beep when sending a command"
         self.assertEqual(
             strings["options"]["step"]["init"]["data"]["beep_on_command"],
