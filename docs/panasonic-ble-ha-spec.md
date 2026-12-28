@@ -179,7 +179,7 @@ Pay close attention to value byte lengths: several EPCs require 2 or 3 bytes on 
 | EPC | Key Name | Bytes | Read Values | Write ON | Write OFF | Notes |
 | --- | --- | --- | --- | --- | --- | --- |
 | `F201` | `NANOE` | 2 | `0x2000` (8192) = ON, `0x0000` = OFF | `2000` | `0000` | Always write together with `C401` (`ALONE_NANOE`) and current `RUN_STATUS`/`RUN_MODE` (see Section 4.4) |
-| `C401` | `ALONE_NANOE` | 1 | `0x01` = standalone nanoe mode, `0x00` = normal | `01` | `00` | Used when turning nanoeX ON while AC is OFF (runs in Fan mode) |
+| `C401` | `ALONE_NANOE` | 1 | `0x01` = nanoe marker, `0x00` = normal marker | `01` | `00` | Interpret with `RUN_STATUS`, `RUN_MODE`, and `F201`: `01` identifies standalone nanoeX in OFF/Fan state, but live Fan confirmation can also report `01` while power is ON and nanoeX is active. The bit alone does not identify standalone operation. |
 | `6C01` | `AUXILIARY_HEAT` | 1 | `0x01` = ON, `0x00` = OFF | `01` | `00` | Valid only when `RUN_MODE == HEAT` (`0x43`) |
 | `1201` | `DRY_OR_CLEAN` | 3 | integer `1` (`000001`) = active, `0` (`000000`) = off | `000001` | `000000` | Internal self-clean (`内部洁净`) when `X2[4] == 0`, or internal drying (`干燥`) when `X2[4] == 1` |
 | `6F01` | `COLD_OR_HOT` | 1 | `0x01` = ON, `0x00` = OFF | `01` | `00` | Powerful Cool (in Cool mode) or Powerful Heat (in Heat mode); mutually exclusive with Sleep and Moist Cool |
@@ -218,11 +218,11 @@ Pay close attention to value byte lengths: several EPCs require 2 or 3 bytes on 
 
 Replicate these multi-property writes so the indoor unit's firmware accepts state transitions cleanly:
 
-1. **Switching HVAC mode (e.g., Cool/Heat/Dry/Fan):** Send `WARN_SET` (if mode has a temperature), `RUN_STATUS = 0x30`, `RUN_MODE = <target>`, and `ALONE_NANOE = 0x00`. Entering Heat must explicitly carry the prior confirmed `AUXILIARY_HEAT` latch as `6C01 = 00` or `01`; omission enables Auxiliary Heat on observed hardware. Ordinary Fan must explicitly carry the prior confirmed `NANOE` latch as `F201 = 0000` or `2000`: live evidence showed omission while nanoeX was on can be reported as Fan + `ALONE_NANOE = 01`, while explicit `F201 = 2000` with `C401 = 00` yields ordinary Fan with nanoeX still on. The same `AUXILIARY_HEAT` carry-forward applies when powering on into the previously confirmed Heat mode.
+1. **Switching HVAC mode (e.g., Cool/Heat/Dry/Fan):** Send `WARN_SET` (if mode has a temperature), `RUN_STATUS = 0x30`, `RUN_MODE = <target>`, and `ALONE_NANOE = 0x00`. Entering Heat must explicitly carry the prior confirmed `AUXILIARY_HEAT` latch as `6C01 = 00` or `01`; omission enables Auxiliary Heat on observed hardware. The same `AUXILIARY_HEAT` carry-forward applies when powering on into the previously confirmed Heat mode. A hardware-observed Heat + nanoeX ON to Fan transition uses one compound frame carrying `F201=2000` and `C401=00`; the matching decoded production readback is active Fan + nanoeX ON + `C401=01`. Treat that marker as valid confirmation only alongside confirmed `RUN_STATUS=ON`. The full post-write `A1` bytes were not retained, so the test fixture reconstructs the exact decoded tuple in the existing golden frame envelope.
 2. **Changing target temperature:** Send `WARN_SET = <encoded_temp>` and `RUN_STATUS = 0x30`.
 3. **Changing fan speed:** Send `WIND_SET = <speed>` and `RUN_STATUS = 0x30`.
 4. **Toggling nanoeX (`F201`):**
-   - While AC is ON (normal mode, including ordinary Fan): send `RUN_STATUS = 0x30`, `RUN_MODE = <current_mode>`, `NANOE = 2000` (or `0000` to turn off), `ALONE_NANOE = 00`. Keep the nanoeX feature switch available in ordinary Fan.
+   - While AC is ON (normal mode, including active Fan with `C401=01`): send `RUN_STATUS = 0x30`, `RUN_MODE = <current_mode>`, `NANOE = 2000` (or `0000` to turn off), `ALONE_NANOE = 00`. Keep the nanoeX feature switch available in ordinary Fan. Turning nanoeX OFF from this active state must not send `RUN_STATUS=31`.
    - While AC is OFF (turn ON standalone nanoeX): send `RUN_STATUS = 0x30`, `RUN_MODE = 0x45` (Fan), `NANOE = 2000`, `ALONE_NANOE = 01`.
    - Turning OFF standalone nanoeX: send `RUN_STATUS = 0x31`, `RUN_MODE = 0x45`, `NANOE = 2000`, `ALONE_NANOE = 01`.
 5. **Enabling Powerful (`6F01`):** Set `RUN_MODE` (Cool or Heat), `WARN_SET`, `AUXILIARY_HEAT` (`00` for Cool, `01` for Heat), `ALONE_NANOE = 00`, `COLD_OR_HOT = 01`, `MOIST_COLD = 00`, `SLEEP = 00`, `RUN_STATUS = 30`.
