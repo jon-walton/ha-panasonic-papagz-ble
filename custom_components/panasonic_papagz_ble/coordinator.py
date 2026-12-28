@@ -302,6 +302,23 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
                         confirmed_snapshot.capabilities.supports_nanoe
                     ):
                         raise CommandValidationError("nanoeX is not supported")
+                    if (
+                        patch.nanoe
+                        and not confirmed_snapshot.state.alone_nanoe
+                        and (
+                            patch.mode == HvacMode.FAN_ONLY
+                            or (
+                                confirmed_snapshot.state.power
+                                and patch.mode is None
+                                and confirmed_snapshot.state.mode
+                                == HvacMode.FAN_ONLY
+                            )
+                        )
+                    ):
+                        raise CommandValidationError(
+                            "nanoeX activation is not supported in ordinary "
+                            "fan-only operation"
+                        )
                     if patch.illumination is not None and not (
                         confirmed_snapshot.capabilities.supports_illumination
                     ):
@@ -410,6 +427,8 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
                         if patch.mode is not None or patch.preset is not None
                         else None
                     )
+                    if patch.mode == HvacMode.FAN_ONLY:
+                        expected_nanoe = False
                     expected_power = patch.power
                     if patch.nanoe is not None:
                         standalone = bool(confirmed_snapshot.state.alone_nanoe)
@@ -480,6 +499,17 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
                         or patch.aux_heat is not None
                     ):
                         expected_power = confirmed_snapshot.state.power
+                    expected_aux_heat = patch.aux_heat
+                    resulting_mode = patch.mode or confirmed_snapshot.state.mode
+                    if patch.preset == PresetMode.MOIST_COOL:
+                        resulting_mode = HvacMode.COOL
+                    if (
+                        expected_aux_heat is None
+                        and resulting_mode == HvacMode.HEAT
+                        and patch.preset
+                        not in (PresetMode.BOOST, PresetMode.MOIST_COOL)
+                    ):
+                        expected_aux_heat = confirmed_snapshot.state.aux_heat
                     expected_intent = CommandIntent(
                         power=expected_power,
                         mode=expected_mode,
@@ -491,7 +521,7 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
                         nanoe=expected_nanoe,
                         alone_nanoe=expected_alone_nanoe,
                         illumination=expected_illumination,
-                        aux_heat=patch.aux_heat,
+                        aux_heat=expected_aux_heat,
                     )
                     try:
                         state = await self.client.async_write_command(

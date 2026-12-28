@@ -62,6 +62,19 @@ class PAPAGZNanoeSwitch(PAPAGZFeatureSwitch):
         super().__init__(coordinator, "nanoex")
 
     @property
+    def available(self) -> bool:
+        """Require a state where nanoeX can be controlled without ambiguity."""
+
+        if not super().available or self.coordinator.data is None:
+            return False
+        state = self.coordinator.data.state
+        return not (
+            state.power
+            and state.mode == HvacMode.FAN_ONLY
+            and not state.alone_nanoe
+        )
+
+    @property
     def is_on(self) -> bool | None:
         """Return active nanoeX operation, not an inactive firmware latch."""
 
@@ -75,11 +88,19 @@ class PAPAGZNanoeSwitch(PAPAGZFeatureSwitch):
     async def async_turn_on(self, **_kwargs: Any) -> None:
         """Start normal or standalone nanoeX operation by confirmed state."""
 
+        if not self.available:
+            raise ServiceValidationError(
+                "nanoeX activation is not supported in ordinary fan-only operation"
+            )
         await self._async_write(CommandIntent(nanoe=True))
 
     async def async_turn_off(self, **_kwargs: Any) -> None:
         """Stop normal or standalone nanoeX operation by confirmed state."""
 
+        if not self.available:
+            raise ServiceValidationError(
+                "nanoeX control is not supported in ordinary fan-only operation"
+            )
         await self._async_write(CommandIntent(nanoe=False))
 
 

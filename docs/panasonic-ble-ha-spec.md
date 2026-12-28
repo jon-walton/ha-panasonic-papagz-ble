@@ -218,7 +218,7 @@ Pay close attention to value byte lengths: several EPCs require 2 or 3 bytes on 
 
 Replicate these multi-property writes so the indoor unit's firmware accepts state transitions cleanly:
 
-1. **Switching HVAC mode (e.g., Cool/Heat/Dry/Fan):** Send `WARN_SET` (if mode has a temperature), `RUN_STATUS = 0x30`, `RUN_MODE = <target>`, and `ALONE_NANOE = 0x00`.
+1. **Switching HVAC mode (e.g., Cool/Heat/Dry/Fan):** Send `WARN_SET` (if mode has a temperature), `RUN_STATUS = 0x30`, `RUN_MODE = <target>`, and `ALONE_NANOE = 0x00`. For ordinary Fan mode, also explicitly send `NANOE = 0x0000`; live evidence showed the transition succeeds when nanoeX is already off, while a compound that omits `F201` while nanoeX is on can be reported as Fan + `ALONE_NANOE = 0x01`.
 2. **Changing target temperature:** Send `WARN_SET = <encoded_temp>` and `RUN_STATUS = 0x30`.
 3. **Changing fan speed:** Send `WIND_SET = <speed>` and `RUN_STATUS = 0x30`.
 4. **Toggling nanoeX (`F201`):**
