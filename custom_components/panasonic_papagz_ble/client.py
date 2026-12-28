@@ -38,6 +38,14 @@ class GattTransportError(PapagzClientError):
     """A connection, setup, or GATT write operation failed."""
 
 
+class IdentityMismatchError(PapagzClientError):
+    """A BLE route resolved to a different air conditioner than expected."""
+
+
+class UnsupportedTemperatureStepError(PapagzClientError):
+    """A BLE route reports a temperature step this integration cannot write."""
+
+
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -103,7 +111,10 @@ class PapagzClient:
         ble_device: Any | None = None,
         ble_device_resolver: BleDeviceResolver | None = None,
         connector: BleConnector | None = None,
+        expected_identity: Identity | None = None,
         connect_timeout: float = 15.0,
+        gatt_operation_timeout: float | None = None,
+        teardown_timeout: float = 1.0,
         indication_timeout: float = 5.0,
         command_setup_attempts: int = 2,
     ) -> None:
@@ -112,12 +123,35 @@ class PapagzClient:
         self._ble_device = ble_device
         self._ble_device_resolver = ble_device_resolver
         self._connector = connector
+        self._expected_identity = expected_identity
         self._connect_timeout = connect_timeout
+        self._gatt_operation_timeout = gatt_operation_timeout or connect_timeout
+        self._teardown_timeout = teardown_timeout
         self._indication_timeout = indication_timeout
         self._command_setup_attempts = max(1, command_setup_attempts)
         self._lock = _route_transaction_lock(hass, address)
 
-    def _resolve_ble_device(self) -> Any:
+    def _validate_route(
+        self,
+        *,
+        identity: Identity,
+        capabilities: Capabilities,
+        expected_identity: Identity | None = None,
+    ) -> None:
+        expected = expected_identity or self._expected_identity
+        if expected is not None and identity.dev_id != expected.dev_id:
+            raise IdentityMismatchError(
+                "the BLE address resolved to a different PAPAGZ DevID; "
+                f"expected {expected.dev_id}, received {identity.dev_id}"
+            )
+        if capabilities.temperature_step != 1.0:
+            raise UnsupportedTemperatureStepError(
+                "this air conditioner uses an unsupported fractional temperature step"
+            )
+
+    def _resolve_ble_device(self, ble_device: Any | None = None) -> Any:
+        if ble_device is not None:
+            return ble_device
         if self._ble_device is not None:
             return self._ble_device
         if self._ble_device_resolver is not None:
@@ -172,11 +206,32 @@ class PapagzClient:
             return
         if notify_started:
             try:
-                await transport.stop_notify(INDICATE_CHARACTERISTIC_UUID)
+                await asyncio.wait_for(
+                    transport.stop_notify(INDICATE_CHARACTERISTIC_UUID),
+                    timeout=self._teardown_timeout,
+                )
+            except TimeoutError:
+                _LOGGER.debug(
+                    "PAPAGZ notification teardown timed out for %s after %gs",
+                    self.address,
+                    self._teardown_timeout,
+                )
             except Exception as exc:  # diagnostics must not mask the transaction result
-                _LOGGER.debug("PAPAGZ notification teardown failed for %s: %s", self.address, exc)
+                _LOGGER.debug(
+                    "PAPAGZ notification teardown failed for %s: %s",
+                    self.address,
+                    exc,
+                )
         try:
-            await transport.disconnect()
+            await asyncio.wait_for(
+                transport.disconnect(), timeout=self._teardown_timeout
+            )
+        except TimeoutError:
+            _LOGGER.debug(
+                "PAPAGZ disconnect timed out for %s after %gs",
+                self.address,
+                self._teardown_timeout,
+            )
         except Exception as exc:
             _LOGGER.debug("PAPAGZ disconnect failed for %s: %s", self.address, exc)
 
@@ -185,6 +240,7 @@ class PapagzClient:
         frame: bytes,
         *,
         expected: CommandIntent,
+        expected_identity: Identity | None = None,
     ) -> ConfirmedState:
         """Write one frame once and return only a matching confirmed A1 state.
 
@@ -200,35 +256,60 @@ class PapagzClient:
             for attempt in range(self._command_setup_attempts):
                 transport = None
                 notify_started = False
-                collection = PapagzIndicationCollection()
+                collection = PapagzIndicationCollection(require_identity=True)
                 awaiting_confirmation = False
 
                 try:
                     deadline = asyncio.get_running_loop().time() + self._connect_timeout
                     transport = await self._connect(self._resolve_ble_device())
                     remaining = max(0.0, deadline - asyncio.get_running_loop().time())
-                    await start_indication_subscription(
-                        transport, collection, timeout=remaining
-                    )
-                    notify_started = True
-                    remaining = max(0.0, deadline - asyncio.get_running_loop().time())
-                    await asyncio.wait_for(
-                        transport.read_gatt_char(READ_CHARACTERISTIC_UUID),
-                        timeout=remaining,
-                    )
+                    try:
+                        await start_indication_subscription(
+                            transport, collection, timeout=remaining
+                        )
+                        notify_started = True
+                        remaining = max(0.0, deadline - asyncio.get_running_loop().time())
+                        capability_bytes = await asyncio.wait_for(
+                            transport.read_gatt_char(READ_CHARACTERISTIC_UUID),
+                            timeout=remaining,
+                        )
+                    except TimeoutError:
+                        raise GattTransportError(
+                            f"PAPAGZ GATT setup for {self.address} exceeded "
+                            f"{self._connect_timeout:g}s"
+                        ) from None
+                    capabilities = decode_capabilities(capability_bytes)
                     try:
                         await collection.wait(self._indication_timeout)
                     except TimeoutError:
+                        if collection.identity is None:
+                            raise MissingIdentityError(
+                                "timed out waiting for the initial B1 DevID identity indication"
+                            ) from None
                         raise MissingStateError(
                             "timed out waiting for the initial A1 confirmed-state indication"
                         ) from None
                     if collection.protocol_error is not None:
                         raise collection.protocol_error
+                    if collection.identity is None:
+                        raise MissingIdentityError(
+                            "no initial B1 DevID identity indication was received"
+                        )
                     if collection.state is None:
                         raise MissingStateError(
                             "no initial A1 confirmed-state indication was received"
                         )
-                    pre_write_state = collection.state
+                    self._validate_route(
+                        identity=collection.identity,
+                        capabilities=capabilities,
+                        expected_identity=expected_identity,
+                    )
+                    pre_write_state = replace(
+                        collection.state,
+                        target_temperature=capabilities.decode_temperature(
+                            collection.state.target_temperature
+                        ),
+                    )
                     collection.expect(expected)
                     awaiting_confirmation = True
                 except asyncio.CancelledError:
@@ -236,6 +317,12 @@ class PapagzClient:
                         transport, notify_started=notify_started
                     )
                     raise
+                except (IdentityMismatchError, UnsupportedTemperatureStepError) as exc:
+                    last_setup_error = exc
+                    await self._cleanup_transport(
+                        transport, notify_started=notify_started
+                    )
+                    break
                 except Exception as exc:
                     last_setup_error = exc
                     await self._cleanup_transport(
@@ -267,9 +354,19 @@ class PapagzClient:
                 try:
                     # The write attempt starts before the await: after this point it
                     # is never safe to retry the frame automatically.
-                    await transport.write_gatt_char(
-                        WRITE_CHARACTERISTIC_UUID, frame, response=True
-                    )
+                    try:
+                        await asyncio.wait_for(
+                            transport.write_gatt_char(
+                                WRITE_CHARACTERISTIC_UUID, frame, response=True
+                            ),
+                            timeout=self._gatt_operation_timeout,
+                        )
+                    except TimeoutError:
+                        raise GattTransportError(
+                            f"PAPAGZ GATT write to {self.address} timed out after "
+                            f"{self._gatt_operation_timeout:g}s",
+                            write_attempted=True,
+                        ) from None
                 except Exception as exc:
                     _LOGGER.warning(
                         "PAPAGZ GATT failure for %s while writing command: %s",
@@ -313,11 +410,18 @@ class PapagzClient:
                     raise UnconfirmedWriteError(
                         "the GATT write completed without a matching A1 confirmation"
                     )
-                return collection.state
+                return replace(
+                    collection.state,
+                    target_temperature=capabilities.decode_temperature(
+                        collection.state.target_temperature
+                    ),
+                )
             finally:
                 await self._cleanup_transport(transport, notify_started=notify_started)
 
-    async def async_read_snapshot(self) -> AirConditionerSnapshot:
+    async def async_read_snapshot(
+        self, *, ble_device: Any | None = None
+    ) -> AirConditionerSnapshot:
         """Subscribe, trigger, and return one complete confirmed snapshot."""
 
         async with self._lock:
@@ -328,7 +432,9 @@ class PapagzClient:
             try:
                 try:
                     deadline = asyncio.get_running_loop().time() + self._connect_timeout
-                    transport = await self._connect(self._resolve_ble_device())
+                    transport = await self._connect(
+                        self._resolve_ble_device(ble_device=ble_device)
+                    )
                     remaining = max(0.0, deadline - asyncio.get_running_loop().time())
                     await start_indication_subscription(
                         transport, collection, timeout=remaining
@@ -377,6 +483,9 @@ class PapagzClient:
                     raise MissingStateError(
                         "no A1 confirmed-state indication was received"
                     )
+                self._validate_route(
+                    identity=collection.identity, capabilities=capabilities
+                )
             finally:
                 await self._cleanup_transport(transport, notify_started=notify_started)
 

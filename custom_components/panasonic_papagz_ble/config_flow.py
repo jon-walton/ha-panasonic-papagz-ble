@@ -7,7 +7,12 @@ from typing import Any, Callable
 import voluptuous as vol
 from homeassistant import config_entries
 
-from .client import MissingIdentityError, PapagzClient, PapagzClientError
+from .client import (
+    MissingIdentityError,
+    PapagzClient,
+    PapagzClientError,
+    UnsupportedTemperatureStepError,
+)
 from .config_entry import snapshot_entry_data
 from .const import (
     CONF_BEEP_ON_COMMAND,
@@ -99,6 +104,8 @@ class PAPAGZConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             snapshot = await client.async_read_snapshot()
         except MissingIdentityError:
             return self.async_abort(reason="missing_identity")
+        except UnsupportedTemperatureStepError:
+            return self.async_abort(reason="unsupported_temperature_step")
         except (PapagzClientError, ProtocolError, OSError, TimeoutError):
             return self.async_abort(reason="cannot_connect")
         except Exception:

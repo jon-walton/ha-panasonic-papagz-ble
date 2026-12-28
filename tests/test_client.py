@@ -3,14 +3,17 @@ import unittest
 
 from custom_components.panasonic_papagz_ble.client import (
     GattTransportError,
+    IdentityMismatchError,
     MissingIdentityError,
     MissingStateError,
     PapagzClient,
     UnconfirmedWriteError,
+    UnsupportedTemperatureStepError,
 )
 from custom_components.panasonic_papagz_ble.protocol import (
     CommandIntent,
     HvacMode,
+    Identity,
     MalformedFrameError,
 )
 
@@ -180,6 +183,59 @@ class PapagzClientTests(unittest.IsolatedAsyncioTestCase):
 
                 with self.assertRaises(MalformedFrameError):
                     await client.async_read_snapshot()
+
+    async def test_command_rejects_a_different_dev_id_before_write(self) -> None:
+        mismatched_b1 = B1.replace(b"B812DAFA44CC", b"AAAAAAAAAAAA")
+        transport = CommandGattTransport(initial_state=A1, confirmation=A1)
+        transport.frames = (mismatched_b1, A1)
+        client = PapagzClient(
+            address="route-address",
+            ble_device=object(),
+            connector=lambda *_args, **_kwargs: _resolved(transport),
+            expected_identity=Identity(
+                dev_id="B812DAFA44CC_0900_CS-Y18KT10N",
+                mac="B8:12:DA:FA:44:CC",
+                category="0900",
+                model="CS-Y18KT10N",
+            ),
+            indication_timeout=0.01,
+            command_setup_attempts=1,
+        )
+
+        with self.assertRaisesRegex(IdentityMismatchError, "different PAPAGZ DevID"):
+            await client.async_write_command(
+                bytes.fromhex("a0080280000130d0000141"),
+                expected=CommandIntent(power=True),
+            )
+
+        self.assertEqual(transport.writes, [])
+        self.assertTrue(transport.disconnected)
+
+    async def test_command_rejects_fractional_temperature_step_before_write(self) -> None:
+        class FractionalCapabilityGatt(CommandGattTransport):
+            async def read_gatt_char(self, uuid: str) -> bytes:
+                await super().read_gatt_char(uuid)
+                return b"4,83,228,46,0,0"
+
+        transport = FractionalCapabilityGatt(initial_state=A1, confirmation=A1)
+        client = PapagzClient(
+            address="route-address",
+            ble_device=object(),
+            connector=lambda *_args, **_kwargs: _resolved(transport),
+            indication_timeout=0.01,
+            command_setup_attempts=1,
+        )
+
+        with self.assertRaisesRegex(
+            UnsupportedTemperatureStepError, "fractional temperature step"
+        ):
+            await client.async_write_command(
+                bytes.fromhex("a0080280000130d0000141"),
+                expected=CommandIntent(power=True),
+            )
+
+        self.assertEqual(transport.writes, [])
+        self.assertTrue(transport.disconnected)
 
     async def test_command_setup_rejects_malformed_and_invalid_a1_before_write(self) -> None:
         invalid_required = without_epc(A1, 0x8000).replace(
@@ -370,6 +426,93 @@ class PapagzClientTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(connector_calls, 2)
         self.assertTrue(all(not transport.writes for transport in transports))
+
+    async def test_command_write_timeout_releases_the_transaction(self) -> None:
+        class HangingWriteGatt(CommandGattTransport):
+            def __init__(self) -> None:
+                super().__init__(initial_state=A1, confirmation=A1)
+                self.write_started = asyncio.Event()
+
+            async def write_gatt_char(self, uuid, data, *, response=None) -> None:
+                self.writes.append(bytes(data))
+                self.write_started.set()
+                await asyncio.Event().wait()
+
+        transport = HangingWriteGatt()
+        client = PapagzClient(
+            address="route-address",
+            ble_device=object(),
+            connector=lambda *_args, **_kwargs: _resolved(transport),
+            gatt_operation_timeout=0.01,
+            indication_timeout=0.01,
+        )
+
+        with self.assertRaisesRegex(GattTransportError, "write.*timed out") as raised:
+            await client.async_write_command(
+                bytes.fromhex("a0080280000130d0000141"),
+                expected=CommandIntent(power=True),
+            )
+
+        self.assertTrue(raised.exception.write_attempted)
+        self.assertTrue(transport.write_started.is_set())
+        self.assertTrue(transport.disconnected)
+
+    async def test_command_setup_timeout_includes_informative_error_message(self) -> None:
+        class HangingCapabilityReadGatt(CommandGattTransport):
+            async def read_gatt_char(self, _uuid: str) -> bytes:
+                await asyncio.Event().wait()
+
+        transport = HangingCapabilityReadGatt(initial_state=A1, confirmation=A1)
+        client = PapagzClient(
+            address="route-address",
+            ble_device=object(),
+            connector=lambda *_args, **_kwargs: _resolved(transport),
+            connect_timeout=0.01,
+            indication_timeout=0.01,
+            command_setup_attempts=1,
+        )
+
+        with self.assertRaisesRegex(
+            GattTransportError, "setup for route-address exceeded"
+        ) as raised:
+            await client.async_write_command(
+                bytes.fromhex("a0080280000130d0000141"),
+                expected=CommandIntent(power=True),
+            )
+
+        self.assertFalse(raised.exception.write_attempted)
+        self.assertEqual(transport.writes, [])
+        self.assertTrue(transport.disconnected)
+
+    async def test_notification_and_disconnect_teardown_are_bounded(self) -> None:
+        class HangingCleanupGatt(FakeGattTransport):
+            def __init__(self) -> None:
+                super().__init__(frames=(B1, A1))
+                self.stop_started = asyncio.Event()
+                self.disconnect_started = asyncio.Event()
+
+            async def stop_notify(self, uuid: str) -> None:
+                self.stop_started.set()
+                await asyncio.Event().wait()
+
+            async def disconnect(self) -> None:
+                self.disconnect_started.set()
+                await asyncio.Event().wait()
+
+        transport = HangingCleanupGatt()
+        client = PapagzClient(
+            address="route-address",
+            ble_device=object(),
+            connector=lambda *_args, **_kwargs: _resolved(transport),
+            teardown_timeout=0.01,
+            indication_timeout=0.01,
+        )
+
+        snapshot = await asyncio.wait_for(client.async_read_snapshot(), timeout=0.1)
+
+        self.assertEqual(snapshot.state.target_temperature, 19.0)
+        self.assertTrue(transport.stop_started.is_set())
+        self.assertTrue(transport.disconnect_started.is_set())
 
     async def test_write_failure_is_not_replayed_on_a_new_connection(self) -> None:
         class FailingWriteGatt(CommandGattTransport):

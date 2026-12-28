@@ -404,11 +404,13 @@ class ControlGatt:
         *,
         initial_state: bytes,
         confirmations: tuple[bytes, ...],
+        b1: bytes = B1,
         write_error: Exception | None = None,
         capability_payload: bytes = b"0,83,228,46,0,0",
     ) -> None:
         self.initial_state = initial_state
         self.confirmations = confirmations
+        self.b1 = b1
         self.write_error = write_error
         self.capability_payload = capability_payload
         self.callback = None
@@ -419,7 +421,7 @@ class ControlGatt:
 
     async def read_gatt_char(self, _uuid) -> bytes:
         assert self.callback is not None
-        self.callback(None, bytearray(B1))
+        self.callback(None, bytearray(self.b1))
         self.callback(None, bytearray(self.initial_state))
         return self.capability_payload
 
@@ -691,6 +693,55 @@ class ConfigFlowTests(unittest.IsolatedAsyncioTestCase):
         )
 
         self.assertEqual(result, {"type": "abort", "reason": "not_connectable"})
+
+    async def test_bluetooth_discovery_shares_route_serialization_when_runtime_data_exists(self) -> None:
+        hass = SimpleNamespace(data={})
+        blocking = BlockingPollGatt(initial_state=A1)
+        active_client = PapagzClient(
+            address="shared-route",
+            hass=hass,
+            ble_device=object(),
+            connector=lambda *_args, **_kwargs: _resolved(blocking),
+            indication_timeout=0.05,
+        )
+
+        discovery_connected = asyncio.Event()
+        discovery_transport = DiscoveryGatt((B1, A1))
+
+        def discovery_connector(*_args, **_kwargs):
+            discovery_connected.set()
+            return _resolved(discovery_transport)
+
+        flow = PAPAGZConfigFlow()
+        flow.hass = hass
+        flow._client_factory = lambda **kwargs: PapagzClient(
+            **kwargs,
+            connector=discovery_connector,
+            indication_timeout=0.05,
+        )
+
+        poll_task = asyncio.create_task(active_client.async_read_snapshot())
+        await blocking.read_started.wait()
+
+        discovery_task = asyncio.create_task(
+            flow.async_step_bluetooth(
+                SimpleNamespace(
+                    address="shared-route",
+                    name="PAPAGZ-CS-Y18KT10N",
+                    device=object(),
+                    connectable=True,
+                )
+            )
+        )
+        await asyncio.sleep(0.01)
+        self.assertFalse(discovery_connected.is_set())
+
+        blocking.release.set()
+        await poll_task
+        result = await discovery_task
+
+        self.assertTrue(discovery_connected.is_set())
+        self.assertEqual(result["type"], "create_entry")
 
 
 async def _resolved(value):
@@ -2562,11 +2613,17 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(entity.native_target_temperature, 21.0)
 
     async def test_entries_apply_independent_live_options_without_connecting_on_edit(self) -> None:
-        first_initial = DiscoveryGatt((b1_for("AAAAAAAAAAAA_0900_CS-Y18KT10N"), A1_OFF))
-        first_beep = ControlGatt(initial_state=A1_OFF, confirmations=(A1,))
-        first_silent = ControlGatt(initial_state=A1, confirmations=(A1_OFF,))
-        second_initial = DiscoveryGatt((b1_for("BBBBBBBBBBBB_0900_CS-Y18KT10N"), A1_OFF))
-        second_silent = ControlGatt(initial_state=A1_OFF, confirmations=(A1,))
+        first_b1 = b1_for("AAAAAAAAAAAA_0900_CS-Y18KT10N")
+        second_b1 = b1_for("BBBBBBBBBBBB_0900_CS-Y18KT10N")
+        first_initial = DiscoveryGatt((first_b1, A1_OFF))
+        first_beep = ControlGatt(initial_state=A1_OFF, confirmations=(A1,), b1=first_b1)
+        first_silent = ControlGatt(
+            initial_state=A1, confirmations=(A1_OFF,), b1=first_b1
+        )
+        second_initial = DiscoveryGatt((second_b1, A1_OFF))
+        second_silent = ControlGatt(
+            initial_state=A1_OFF, confirmations=(A1,), b1=second_b1
+        )
         first_transports = iter((first_initial, first_beep, first_silent))
         second_transports = iter((second_initial, second_silent))
         connector_calls = 0
@@ -2977,6 +3034,71 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(first_command.writes), 1)
         self.assertTrue(first.data.state.power)
 
+    async def test_poll_identity_mismatch_marks_unavailable_immediately(self) -> None:
+        transports = iter(
+            (
+                DiscoveryGatt((B1, A1)),
+                DiscoveryGatt(
+                    (b1_for("AAAAAAAAAAAA_0900_CS-Y18KT10N"), A1)
+                ),
+            )
+        )
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            expected_identity=Identity(
+                dev_id="B812DAFA44CC_0900_CS-Y18KT10N",
+                mac="B8:12:DA:FA:44:CC",
+                category="0900",
+                model="CS-Y18KT10N",
+            ),
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(next(transports)),
+                indication_timeout=0.01,
+            ),
+        )
+        await coordinator.async_refresh()
+
+        with self.assertRaisesRegex(RuntimeError, "different PAPAGZ DevID") as raised:
+            await coordinator.async_refresh()
+
+        self.assertNotIn("PAPAGZ GATT transaction failed", str(raised.exception))
+        self.assertFalse(coordinator.available)
+
+    async def test_poll_fractional_temperature_step_marks_unavailable_immediately(self) -> None:
+        class FractionalCapabilityGatt(DiscoveryGatt):
+            async def read_gatt_char(self, uuid: str) -> bytes:
+                await super().read_gatt_char(uuid)
+                return b"4,83,228,46,0,0"
+
+        transports = iter(
+            (
+                DiscoveryGatt((B1, A1)),
+                FractionalCapabilityGatt((B1, A1)),
+            )
+        )
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(next(transports)),
+                indication_timeout=0.01,
+            ),
+        )
+        await coordinator.async_refresh()
+
+        with self.assertRaisesRegex(
+            RuntimeError, "unsupported fractional temperature step"
+        ) as raised:
+            await coordinator.async_refresh()
+
+        self.assertNotIn("PAPAGZ GATT transaction failed", str(raised.exception))
+        self.assertFalse(coordinator.available)
+
     async def test_poll_failures_retain_state_then_unavailable_after_three_and_recover(self) -> None:
         transports = iter((
             DiscoveryGatt((B1, A1)),
@@ -3083,6 +3205,42 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(coordinator.data.state.power)
         self.assertEqual(len(unconfirmed.writes), 1)
         self.assertTrue(any("reconciled" in message for message in logs.output))
+
+    async def test_unrelated_poll_expires_pending_unconfirmed_expectation(self) -> None:
+        transports = iter(
+            (
+                DiscoveryGatt((B1, A1_OFF)),
+                ControlGatt(initial_state=A1_OFF, confirmations=(A1_OFF,)),
+                DiscoveryGatt((B1, A1_OFF)),
+                DiscoveryGatt((B1, A1)),
+            )
+        )
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(next(transports)),
+                indication_timeout=0.01,
+            ),
+        )
+        await coordinator.async_refresh()
+
+        with self.assertRaises(HomeAssistantError):
+            await PAPAGZClimate(coordinator).async_turn_on()
+        self.assertIs(
+            coordinator.last_command_confirmation.status,
+            CommandConfirmationStatus.UNCONFIRMED,
+        )
+
+        await coordinator.async_refresh()
+        await coordinator.async_refresh()
+
+        self.assertIs(
+            coordinator.last_command_confirmation.status,
+            CommandConfirmationStatus.UNCONFIRMED,
+        )
 
     async def test_unconfirmed_write_keeps_old_state_logs_and_is_not_replayed(self) -> None:
         transport = ControlGatt(initial_state=A1_OFF, confirmations=(A1_OFF,))
@@ -3390,6 +3548,79 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(candidate.writes, [])
         self.assertTrue(candidate.disconnected)
         self.assertEqual(entity.unique_id, "B812DAFA44CC_0900_CS-Y18KT10N")
+
+    async def test_rescan_does_not_pin_stale_ble_device_onto_client(self) -> None:
+        discovered_device = object()
+        fresh_device = object()
+        seen_devices: list[object] = []
+        resolved_calls: list[str] = []
+
+        def resolve_device(address: str) -> object:
+            resolved_calls.append(address)
+            return fresh_device
+
+        transports = iter(
+            (
+                ReadOnlyRescanGatt((B1, A1)),
+                DiscoveryGatt((B1, A1)),
+            )
+        )
+
+        def candidate_connector(ble_device, _timeout):
+            seen_devices.append(ble_device)
+            return _resolved(next(transports))
+
+        old_client = PapagzClient(
+            address="old-route",
+            ble_device=object(),
+            connector=lambda *_args, **_kwargs: _resolved(DiscoveryGatt((B1, A1))),
+            indication_timeout=0.01,
+        )
+        entry = SimpleNamespace(
+            entry_id="entry-one",
+            unique_id="B812DAFA44CC_0900_CS-Y18KT10N",
+            data={"address": "old-route"},
+        )
+
+        class FakeConfigEntries:
+            def async_update_entry(self, updated_entry, **kwargs) -> None:
+                updated_entry.data = kwargs["data"]
+
+        async def discovery_factory():
+            yield SimpleNamespace(
+                address="new-route",
+                name="PAPAGZ#",
+                device=discovered_device,
+                connectable=True,
+            )
+
+        coordinator = PAPAGZCoordinator(
+            SimpleNamespace(config_entries=FakeConfigEntries()),
+            "old-route",
+            client=old_client,
+            expected_identity=Identity(
+                dev_id="B812DAFA44CC_0900_CS-Y18KT10N",
+                mac="B8:12:DA:FA:44:CC",
+                category="0900",
+                model="CS-Y18KT10N",
+            ),
+            config_entry=entry,
+            discovery_factory=discovery_factory,
+            client_factory=lambda **kwargs: PapagzClient(
+                **kwargs,
+                ble_device_resolver=resolve_device,
+                connector=candidate_connector,
+                indication_timeout=0.01,
+            ),
+        )
+
+        await PAPAGZRescanButton(coordinator).async_press()
+        self.assertEqual(seen_devices, [discovered_device])
+        self.assertEqual(resolved_calls, [])
+
+        await coordinator.async_refresh()
+        self.assertEqual(resolved_calls, ["new-route"])
+        self.assertEqual(seen_devices, [discovered_device, fresh_device])
 
     async def test_rescan_button_rejects_mismatched_dev_id_without_changing_route_or_state(self) -> None:
         original = DiscoveryGatt((B1, A1))
@@ -3731,6 +3962,51 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(registration["matcher"], {"connectable": True})
         self.assertEqual(registration["mode"], BluetoothScanningMode.ACTIVE)
         self.assertTrue(registration["unregistered"])
+
+    async def test_discovery_drains_queued_advertisements_after_deadline_expires(self) -> None:
+        registrations = []
+
+        class BluetoothScanningMode:
+            ACTIVE = "active"
+
+        bluetooth = ModuleType("homeassistant.components.bluetooth")
+        bluetooth.BluetoothScanningMode = BluetoothScanningMode
+
+        def async_register_callback(_hass, callback, _matcher, _mode):
+            registrations.append(callback)
+            return lambda: None
+
+        bluetooth.async_register_callback = async_register_callback
+        with patch.dict(sys.modules, {"homeassistant.components.bluetooth": bluetooth}):
+            discovery = async_discover_papagz(SimpleNamespace(), timeout=0.02)
+            first_task = asyncio.create_task(anext(discovery))
+            await asyncio.sleep(0)
+            callback = registrations[0]
+            callback(
+                SimpleNamespace(
+                    address="first-route",
+                    name="PAPAGZ#",
+                    device=object(),
+                    connectable=True,
+                ),
+                object(),
+            )
+            callback(
+                SimpleNamespace(
+                    address="second-route",
+                    name="PAPAGZ#",
+                    device=object(),
+                    connectable=True,
+                ),
+                object(),
+            )
+            first = await first_task
+            await asyncio.sleep(0.03)
+            second = await anext(discovery)
+            await discovery.aclose()
+
+        self.assertEqual(first.address, "first-route")
+        self.assertEqual(second.address, "second-route")
 
     async def test_entries_have_independent_coordinator_state(self) -> None:
         first_transport = DiscoveryGatt((b1_for("AAAAAAAAAAAA_0900_CS-Y18KT10N"), A1))

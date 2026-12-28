@@ -13,9 +13,11 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 
 from .client import (
     AirConditionerSnapshot,
+    IdentityMismatchError,
     PapagzClient,
     PapagzClientError,
     UnconfirmedWriteError,
+    UnsupportedTemperatureStepError,
 )
 from .config_entry import snapshot_entry_data
 from .const import DEFAULT_BEEP_ON_COMMAND, DOMAIN
@@ -123,7 +125,11 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
         self._discovery_factory = discovery_factory or (
             lambda: async_discover_papagz(hass)
         )
-        self.client = client or self._client_factory(address=address, hass=hass)
+        self.client = client or self._client_factory(
+            address=address,
+            hass=hass,
+            expected_identity=expected_identity,
+        )
         self._rescan_task: asyncio.Task[None] | None = None
         self._command_coalesce_delay = command_coalesce_delay
         self._beep_on_command = beep_on_command
@@ -193,6 +199,22 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
                 value.hex().upper(),
             )
 
+    def _record_permanent_transaction_failure(self) -> None:
+        """Make deterministic route/protocol failures immediately unavailable."""
+
+        was_available = self.available
+        self._consecutive_transaction_failures = max(
+            3, self._consecutive_transaction_failures
+        )
+        if was_available:
+            _LOGGER.warning(
+                "PAPAGZ %s is unavailable after a deterministic route or capability failure",
+                self.address,
+            )
+            update_listeners = getattr(self, "async_update_listeners", None)
+            if callable(update_listeners):
+                update_listeners()
+
     def _record_transaction_failure(self) -> None:
         self._consecutive_transaction_failures += 1
         if self._consecutive_transaction_failures == 3:
@@ -227,19 +249,17 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
         self.identity = snapshot.identity
         self._log_novel_protocol_values(snapshot)
         self._set_poll_interval_from_state(snapshot.state)
-        if (
-            self._pending_confirmation is not None
-            and self._pending_confirmation.matches(snapshot.state)
-        ):
-            self._record_command_confirmation(
-                CommandConfirmationStatus.CONFIRMED_BY_LATER_POLL,
-                self._pending_confirmation,
-                write_attempted=True,
-            )
-            _LOGGER.info(
-                "PAPAGZ %s reconciled an unconfirmed command from a later matching poll",
-                self.address,
-            )
+        if self._pending_confirmation is not None:
+            if self._pending_confirmation.matches(snapshot.state):
+                self._record_command_confirmation(
+                    CommandConfirmationStatus.CONFIRMED_BY_LATER_POLL,
+                    self._pending_confirmation,
+                    write_attempted=True,
+                )
+                _LOGGER.info(
+                    "PAPAGZ %s reconciled an unconfirmed command from a later matching poll",
+                    self.address,
+                )
             self._pending_confirmation = None
         if previous_failures:
             _LOGGER.info(
@@ -324,12 +344,18 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
                         state = await self.client.async_write_command(
                             frame,
                             expected=expected_intent,
+                            expected_identity=self._expected_identity,
                         )
                     except Exception as exc:
                         write_attempted = bool(
                             isinstance(exc, PapagzClientError) and exc.write_attempted
                         )
-                        if not isinstance(exc, UnconfirmedWriteError):
+                        if isinstance(
+                            exc,
+                            (IdentityMismatchError, UnsupportedTemperatureStepError),
+                        ):
+                            self._record_permanent_transaction_failure()
+                        elif not isinstance(exc, UnconfirmedWriteError):
                             self._record_transaction_failure()
                         self._record_command_confirmation(
                             (
@@ -409,10 +435,16 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
                     candidate_client = self._client_factory(
                         address=address,
                         hass=self._hass,
-                        ble_device=device,
+                        expected_identity=expected,
                     )
                     try:
-                        snapshot = await candidate_client.async_read_snapshot()
+                        snapshot = await candidate_client.async_read_snapshot(
+                            ble_device=device
+                        )
+                    except IdentityMismatchError as exc:
+                        saw_mismatch = True
+                        candidate_errors.append(f"{address}: {exc}")
+                        continue
                     except Exception as exc:
                         candidate_errors.append(f"{address}: {exc}")
                         continue
@@ -473,18 +505,22 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
             async with self._transaction_lock:
                 snapshot = await self.client.async_read_snapshot()
                 if snapshot.capabilities.temperature_step != 1.0:
-                    raise UpdateFailed(
+                    raise UnsupportedTemperatureStepError(
                         "this air conditioner uses an unsupported fractional temperature step"
                     )
                 if (
                     self._expected_identity is not None
                     and snapshot.identity.dev_id != self._expected_identity.dev_id
                 ):
-                    raise UpdateFailed(
+                    raise IdentityMismatchError(
                         "the BLE address resolved to a different PAPAGZ DevID; "
-                        "leaving the entry unavailable"
+                        f"expected {self._expected_identity.dev_id}, received "
+                        f"{snapshot.identity.dev_id}"
                     )
                 snapshot = self._record_transaction_success(snapshot)
+        except (IdentityMismatchError, UnsupportedTemperatureStepError) as exc:
+            self._record_permanent_transaction_failure()
+            raise UpdateFailed(str(exc)) from None
         except (OSError, TimeoutError, ProtocolError, PapagzClientError) as exc:
             self._record_transaction_failure()
             raise UpdateFailed(str(exc)) from exc
