@@ -200,6 +200,7 @@ from custom_components.panasonic_papagz_ble.config_flow import (  # noqa: E402
     PAPAGZOptionsFlow,
 )
 from custom_components.panasonic_papagz_ble.coordinator import PAPAGZCoordinator  # noqa: E402
+from custom_components.panasonic_papagz_ble.discovery import async_discover_papagz  # noqa: E402
 from custom_components.panasonic_papagz_ble.button import PAPAGZRescanButton  # noqa: E402
 from custom_components.panasonic_papagz_ble.climate import PAPAGZClimate  # noqa: E402
 from custom_components.panasonic_papagz_ble.protocol import Identity  # noqa: E402
@@ -1479,6 +1480,152 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(candidate_calls, 1)
         self.assertEqual(config_entries.updates, 1)
         self.assertEqual(candidate.writes, [])
+
+    async def test_rescan_waits_for_another_entry_using_the_same_advertised_route(self) -> None:
+        old_transport = DiscoveryGatt((B1, A1))
+        blocking_poll = BlockingPollGatt(initial_state=A1)
+        candidate_transport = ReadOnlyRescanGatt((B1, A1))
+        candidate_connected = asyncio.Event()
+
+        class FakeConfigEntries:
+            def async_update_entry(self, entry, *, data) -> None:
+                entry.data = data
+
+        hass = SimpleNamespace(data={}, config_entries=FakeConfigEntries())
+        old_client = PapagzClient(
+            address="old-route",
+            hass=hass,
+            ble_device=object(),
+            connector=lambda *_args, **_kwargs: _resolved(old_transport),
+            indication_timeout=0.01,
+        )
+        route_client = PapagzClient(
+            address="shared-route",
+            hass=hass,
+            ble_device=object(),
+            connector=lambda *_args, **_kwargs: _resolved(blocking_poll),
+            indication_timeout=0.01,
+        )
+        route_owner = PAPAGZCoordinator(hass, "shared-route", client=route_client)
+        entry = SimpleNamespace(
+            entry_id="entry-one",
+            unique_id="B812DAFA44CC_0900_CS-Y18KT10N",
+            data={"address": "old-route"},
+        )
+
+        async def discovery_factory():
+            yield SimpleNamespace(
+                address="shared-route",
+                name="PAPAGZ#",
+                device=object(),
+                connectable=True,
+            )
+
+        def client_factory(**kwargs):
+            async def connector(*_args, **_kwargs):
+                candidate_connected.set()
+                return candidate_transport
+
+            return PapagzClient(
+                **kwargs,
+                connector=connector,
+                indication_timeout=0.01,
+            )
+
+        rescanning = PAPAGZCoordinator(
+            hass,
+            "old-route",
+            client=old_client,
+            expected_identity=Identity(
+                dev_id="B812DAFA44CC_0900_CS-Y18KT10N",
+                mac="B8:12:DA:FA:44:CC",
+                category="0900",
+                model="CS-Y18KT10N",
+            ),
+            config_entry=entry,
+            discovery_factory=discovery_factory,
+            client_factory=client_factory,
+        )
+        await rescanning.async_refresh()
+
+        active_poll = asyncio.create_task(route_owner.async_refresh())
+        await blocking_poll.read_started.wait()
+        rescan = asyncio.create_task(PAPAGZRescanButton(rescanning).async_press())
+        await asyncio.sleep(0.02)
+        self.assertFalse(candidate_connected.is_set())
+
+        blocking_poll.release.set()
+        await active_poll
+        await rescan
+
+        self.assertTrue(candidate_connected.is_set())
+        self.assertEqual(candidate_transport.writes, [])
+
+    async def test_production_discovery_observes_only_fresh_connectable_papagz_callbacks(self) -> None:
+        registrations = []
+
+        class BluetoothScanningMode:
+            ACTIVE = "active"
+
+        bluetooth = ModuleType("homeassistant.components.bluetooth")
+        bluetooth.BluetoothScanningMode = BluetoothScanningMode
+
+        def async_register_callback(hass, callback, matcher, mode):
+            registration = {
+                "callback": callback,
+                "matcher": matcher,
+                "mode": mode,
+                "unregistered": False,
+            }
+            registrations.append(registration)
+
+            def unregister() -> None:
+                registration["unregistered"] = True
+
+            return unregister
+
+        bluetooth.async_register_callback = async_register_callback
+        with patch.dict(sys.modules, {"homeassistant.components.bluetooth": bluetooth}):
+            discovery = async_discover_papagz(SimpleNamespace(), timeout=0.05)
+            result_task = asyncio.create_task(anext(discovery))
+            await asyncio.sleep(0)
+            registration = registrations[0]
+            registration["callback"](
+                SimpleNamespace(
+                    address="ignored-non-papagz",
+                    name="Not PAPAGZ",
+                    device=object(),
+                    connectable=True,
+                ),
+                object(),
+            )
+            registration["callback"](
+                SimpleNamespace(
+                    address="ignored-passive",
+                    name="PAPAGZ#",
+                    device=object(),
+                    connectable=False,
+                ),
+                object(),
+            )
+            device = SimpleNamespace(name="PAPAGZ-CS")
+            registration["callback"](
+                SimpleNamespace(
+                    address="fresh-route",
+                    name="PAPAGZ-CS",
+                    device=device,
+                    connectable=True,
+                ),
+                object(),
+            )
+            advertisement = await result_task
+            await discovery.aclose()
+
+        self.assertEqual(advertisement.address, "fresh-route")
+        self.assertIs(advertisement.device, device)
+        self.assertEqual(registration["matcher"], {"connectable": True})
+        self.assertEqual(registration["mode"], BluetoothScanningMode.ACTIVE)
+        self.assertTrue(registration["unregistered"])
 
     async def test_entries_have_independent_coordinator_state(self) -> None:
         first_transport = DiscoveryGatt((b1_for("AAAAAAAAAAAA_0900_CS-Y18KT10N"), A1))

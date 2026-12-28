@@ -21,7 +21,6 @@ from .const import (
     DOMAIN,
 )
 from .discovery import async_discover_papagz
-from .probe import is_papagz_name
 from .protocol import CommandIntent, HvacMode, Identity, ProtocolError, encode_command
 
 _LOGGER = logging.getLogger(__name__)
@@ -267,21 +266,13 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
             saw_candidate = False
             saw_mismatch = False
             candidate_errors: list[str] = []
-            seen_addresses: set[str] = set()
             discovery = self._discovery_factory()
             try:
                 async for advertisement in discovery:
                     address = getattr(advertisement, "address", None)
-                    name = getattr(advertisement, "name", None)
                     device = getattr(advertisement, "device", None)
-                    if (
-                        not address
-                        or address in seen_addresses
-                        or not getattr(advertisement, "connectable", True)
-                        or not is_papagz_name(name)
-                    ):
+                    if not address or not getattr(advertisement, "connectable", True):
                         continue
-                    seen_addresses.add(address)
                     saw_candidate = True
                     candidate_client = self._client_factory(
                         address=address,

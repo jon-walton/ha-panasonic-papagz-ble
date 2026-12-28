@@ -46,7 +46,11 @@ async def async_discover_papagz(
             service_info.device, "name", None
         )
         address = getattr(service_info, "address", None)
-        if not address or not is_papagz_name(name):
+        if (
+            not address
+            or not is_papagz_name(name)
+            or not getattr(service_info, "connectable", True)
+        ):
             return
         if address in seen:
             return

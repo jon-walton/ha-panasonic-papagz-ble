@@ -10,6 +10,7 @@ import logging
 from typing import Any
 
 from .const import (
+    DOMAIN,
     INDICATE_CHARACTERISTIC_UUID,
     READ_CHARACTERISTIC_UUID,
     WRITE_CHARACTERISTIC_UUID,
@@ -68,6 +69,20 @@ class AirConditionerSnapshot:
 
 BleDeviceResolver = Callable[[str], Any]
 BleConnector = Callable[[Any, float], Any | Awaitable[Any]]
+_ROUTE_TRANSACTION_LOCKS = "route_transaction_locks"
+
+
+def _route_transaction_lock(hass: Any | None, address: str) -> asyncio.Lock:
+    """Share the GATT transaction lock among clients targeting one route."""
+
+    if hass is None:
+        return asyncio.Lock()
+    runtime = getattr(hass, "data", None)
+    if not isinstance(runtime, dict):
+        return asyncio.Lock()
+    integration_data = runtime.setdefault(DOMAIN, {})
+    locks = integration_data.setdefault(_ROUTE_TRANSACTION_LOCKS, {})
+    return locks.setdefault(address, asyncio.Lock())
 
 
 class PapagzClient:
@@ -91,6 +106,7 @@ class PapagzClient:
         connect_timeout: float = 15.0,
         indication_timeout: float = 5.0,
         command_setup_attempts: int = 2,
+        transaction_lock: asyncio.Lock | None = None,
     ) -> None:
         self.address = address
         self._hass = hass
@@ -100,7 +116,7 @@ class PapagzClient:
         self._connect_timeout = connect_timeout
         self._indication_timeout = indication_timeout
         self._command_setup_attempts = max(1, command_setup_attempts)
-        self._lock = asyncio.Lock()
+        self._lock = transaction_lock or _route_transaction_lock(hass, address)
 
     def _resolve_ble_device(self) -> Any:
         if self._ble_device is not None:
