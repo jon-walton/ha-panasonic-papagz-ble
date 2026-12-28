@@ -11,8 +11,10 @@ from .client import MissingIdentityError, PapagzClient, PapagzClientError
 from .config_entry import snapshot_entry_data
 from .const import (
     CONF_BEEP_ON_COMMAND,
+    CONF_PROTOCOL_DIAGNOSTICS,
     CONFIG_ENTRY_VERSION,
     DEFAULT_BEEP_ON_COMMAND,
+    DEFAULT_PROTOCOL_DIAGNOSTICS,
     DOMAIN,
 )
 from .probe import is_papagz_name
@@ -20,19 +22,26 @@ from .protocol import ProtocolError
 
 
 class PAPAGZOptionsFlow(config_entries.OptionsFlow):
-    """Edit one air conditioner's command-beep preference."""
+    """Edit one air conditioner's command and diagnostics options."""
 
     def __init__(self, config_entry: config_entries.ConfigEntry) -> None:
         self._config_entry = config_entry
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> Any:
-        """Persist beep preferences without opening a BLE connection."""
+        """Persist entry options without opening a BLE connection."""
 
         if user_input is not None:
             return self.async_create_entry(
                 title="",
                 data={
                     CONF_BEEP_ON_COMMAND: user_input[CONF_BEEP_ON_COMMAND],
+                    CONF_PROTOCOL_DIAGNOSTICS: user_input.get(
+                        CONF_PROTOCOL_DIAGNOSTICS,
+                        self.config_entry.options.get(
+                            CONF_PROTOCOL_DIAGNOSTICS,
+                            DEFAULT_PROTOCOL_DIAGNOSTICS,
+                        ),
+                    ),
                 },
             )
 
@@ -46,7 +55,14 @@ class PAPAGZOptionsFlow(config_entries.OptionsFlow):
                             CONF_BEEP_ON_COMMAND,
                             DEFAULT_BEEP_ON_COMMAND,
                         ),
-                    ): bool
+                    ): bool,
+                    vol.Required(
+                        CONF_PROTOCOL_DIAGNOSTICS,
+                        default=self.config_entry.options.get(
+                            CONF_PROTOCOL_DIAGNOSTICS,
+                            DEFAULT_PROTOCOL_DIAGNOSTICS,
+                        ),
+                    ): bool,
                 }
             ),
         )
@@ -99,5 +115,8 @@ class PAPAGZConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return self.async_create_entry(
             title=identity.display_name,
             data=data,
-            options={CONF_BEEP_ON_COMMAND: DEFAULT_BEEP_ON_COMMAND},
+            options={
+                CONF_BEEP_ON_COMMAND: DEFAULT_BEEP_ON_COMMAND,
+                CONF_PROTOCOL_DIAGNOSTICS: DEFAULT_PROTOCOL_DIAGNOSTICS,
+            },
         )
