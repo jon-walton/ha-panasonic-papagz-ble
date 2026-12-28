@@ -723,6 +723,62 @@ class PapagzClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(write_transport_2.writes), 1)
         self.assertEqual(mismatch_readback.writes, [])
 
+    async def test_confirmation_timeout_reports_truthful_reason_and_reads_back_silent_readback_epc(
+        self,
+    ) -> None:
+        # 1. Zero post-write A1 indications without readback_epcs reports no A1 arrived
+        silent_transport = CommandGattTransport(initial_state=A1, confirmation=())
+        silent_client = PapagzClient(
+            address="route-address",
+            ble_device=object(),
+            connector=lambda *_args, **_kwargs: _resolved(silent_transport),
+            indication_timeout=0.02,
+        )
+        with self.assertRaises(UnconfirmedWriteError) as silent_err:
+            await silent_client.async_write_command(
+                bytes.fromhex("a0060180000131"),
+                expected=CommandIntent(power=False),
+            )
+        self.assertIn("no post-write A1 indication arrived", str(silent_err.exception))
+
+        # 2. Unmatched post-write A1 reports which field(s) differed
+        unmatched_transport = CommandGattTransport(initial_state=A1, confirmation=A1)
+        unmatched_client = PapagzClient(
+            address="route-address",
+            ble_device=object(),
+            connector=lambda *_args, **_kwargs: _resolved(unmatched_transport),
+            indication_timeout=0.02,
+        )
+        with self.assertRaises(UnconfirmedWriteError) as unmatched_err:
+            await unmatched_client.async_write_command(
+                bytes.fromhex("a0060180000131"),
+                expected=CommandIntent(power=False),
+            )
+        self.assertIn("none matched", str(unmatched_err.exception))
+        self.assertIn("power (expected=False, got=True)", str(unmatched_err.exception))
+
+        # 3. Silent write with readback_epcs falls back to one read-only 0xB008 readback
+        illum_off_frame = A1.replace(
+            bytes.fromhex("c1010100"), bytes.fromhex("c1010101")
+        )
+        silent_write = CommandGattTransport(initial_state=A1, confirmation=())
+        readback = FakeGattTransport(frames=(B1, illum_off_frame))
+        transports = iter((silent_write, readback))
+        readback_client = PapagzClient(
+            address="route-address",
+            ble_device=object(),
+            connector=lambda *_args, **_kwargs: _resolved(next(transports)),
+            indication_timeout=0.02,
+        )
+        state = await readback_client.async_write_command(
+            bytes.fromhex("a00601c1010101"),
+            expected=CommandIntent(illumination=False),
+            readback_epcs=frozenset({0xC101}),
+        )
+        self.assertIs(state.illumination, False)
+        self.assertEqual(len(silent_write.writes), 1)
+        self.assertTrue(readback.disconnected)
+
 
 async def _resolved(value):
     return value

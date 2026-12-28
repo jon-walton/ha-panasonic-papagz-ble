@@ -824,6 +824,27 @@ class CommandPlanningTests(unittest.TestCase):
             frozenset({0x6C01}),
         )
 
+    def test_command_intent_describe_mismatches_reports_differing_fields(self) -> None:
+        state = self._golden_state(power=True, mode=HvacMode.HEAT)
+        mismatches = CommandIntent(
+            power=False,
+            mode=HvacMode.COOL,
+            illumination=False,
+        ).describe_mismatches(state)
+
+        self.assertEqual(
+            mismatches,
+            [
+                "power (expected=False, got=True)",
+                "mode (expected=cool, got=heat)",
+                "illumination (expected=False, got=True)",
+            ],
+        )
+        self.assertEqual(
+            CommandIntent(power=True, mode=HvacMode.HEAT).describe_mismatches(state),
+            [],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

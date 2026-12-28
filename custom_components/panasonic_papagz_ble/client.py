@@ -433,6 +433,7 @@ class PapagzClient:
                     raise GattTransportError(
                         f"PAPAGZ GATT write failed: {exc}", write_attempted=True
                     ) from exc
+                missing_readback: frozenset[int] = frozenset()
                 try:
                     await collection.wait(self._indication_timeout)
                 except TimeoutError:
@@ -446,30 +447,43 @@ class PapagzClient:
                             self.address,
                         )
                         return pre_write_state
-                    _LOGGER.warning(
-                        "PAPAGZ confirmation timeout for %s; write remains unconfirmed",
-                        self.address,
-                    )
-                    raise UnconfirmedWriteError(
-                        "the GATT write completed without a matching A1 confirmation"
-                    ) from None
-                if collection.protocol_error is not None:
-                    _LOGGER.warning(
-                        "PAPAGZ confirmation failure for %s: %s",
-                        self.address,
-                        collection.protocol_error,
-                    )
-                    raise UnconfirmedWriteError(
-                        "the GATT write received a malformed A1 confirmation: "
-                        f"{collection.protocol_error}"
-                    ) from collection.protocol_error
-                if collection.state is None:
-                    raise UnconfirmedWriteError(
-                        "the GATT write completed without a matching A1 confirmation"
-                    )
-                missing_readback = readback_epcs - set(collection.state.properties)
-                if not missing_readback:
-                    return _scale_state_temperature(capabilities, collection.state)
+                    if readback_epcs and not collection.saw_unmatched_state:
+                        _LOGGER.info(
+                            "PAPAGZ %s emitted no post-write A1 within %gs for %s; "
+                            "verifying via read-only 0xB008 readback",
+                            self.address,
+                            self._indication_timeout,
+                            ", ".join(f"0x{epc:04X}" for epc in sorted(readback_epcs)),
+                        )
+                        missing_readback = readback_epcs
+                    else:
+                        reason = collection.describe_timeout(self._indication_timeout)
+                        _LOGGER.warning(
+                            "PAPAGZ confirmation timeout for %s; write remains unconfirmed (%s)",
+                            self.address,
+                            reason,
+                        )
+                        raise UnconfirmedWriteError(
+                            f"the GATT write completed, but {reason}"
+                        ) from None
+                else:
+                    if collection.protocol_error is not None:
+                        _LOGGER.warning(
+                            "PAPAGZ confirmation failure for %s: %s",
+                            self.address,
+                            collection.protocol_error,
+                        )
+                        raise UnconfirmedWriteError(
+                            "the GATT write received a malformed A1 confirmation: "
+                            f"{collection.protocol_error}"
+                        ) from collection.protocol_error
+                    if collection.state is None:
+                        raise UnconfirmedWriteError(
+                            "the GATT write completed without a matching A1 confirmation"
+                        )
+                    missing_readback = readback_epcs - set(collection.state.properties)
+                    if not missing_readback:
+                        return _scale_state_temperature(capabilities, collection.state)
 
                 await self._cleanup_transport(transport, notify_started=notify_started)
                 transport = None
@@ -485,15 +499,24 @@ class PapagzClient:
                 except GattTransportError as exc:
                     raise GattTransportError(str(exc), write_attempted=True) from exc
 
-                if not readback_epcs.issubset(snapshot.state.properties) or not (
-                    expected.matches(
-                        snapshot.state,
-                        allow_omitted_epcs=frozenset({0x6C01, 0xC101})
-                        - readback_epcs,
+                allow_after_readback = frozenset({0x6C01, 0xC101}) - readback_epcs
+                missing_after_readback = readback_epcs - set(snapshot.state.properties)
+                if missing_after_readback:
+                    missing_text = ", ".join(
+                        f"0x{epc:04X}" for epc in sorted(missing_after_readback)
                     )
-                ):
                     raise UnconfirmedWriteError(
-                        "the fresh-connection 0xB008 readback did not confirm the written state"
+                        "the fresh-connection 0xB008 readback omitted expected "
+                        f"property {missing_text}"
+                    )
+                mismatches = expected.describe_mismatches(
+                    snapshot.state,
+                    allow_omitted_epcs=allow_after_readback,
+                )
+                if mismatches:
+                    raise UnconfirmedWriteError(
+                        "the fresh-connection 0xB008 readback did not confirm the "
+                        f"written state: {', '.join(mismatches)}"
                     )
                 return snapshot.state
             finally:

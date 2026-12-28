@@ -221,6 +221,74 @@ class CommandIntent:
             aux_heat=aux_heat if aux_heat is not None else self.aux_heat,
         )
 
+    def describe_mismatches(
+        self,
+        state: ConfirmedState,
+        *,
+        allow_omitted_epcs: frozenset[int] = frozenset(),
+    ) -> list[str]:
+        """Return human-readable mismatches between declared intent and state."""
+
+        mismatches: list[str] = []
+        if self.power is not None and state.power is not self.power:
+            mismatches.append(f"power (expected={self.power}, got={state.power})")
+        if self.mode is not None and state.mode != self.mode:
+            expected_mode = self.mode.value if hasattr(self.mode, "value") else self.mode
+            actual_mode = state.mode.value if hasattr(state.mode, "value") else state.mode
+            mismatches.append(f"mode (expected={expected_mode}, got={actual_mode})")
+        if (
+            self.target_temperature is not None
+            and state.target_temperature != float(self.target_temperature)
+        ):
+            mismatches.append(
+                f"target_temperature (expected={float(self.target_temperature)}, "
+                f"got={state.target_temperature})"
+            )
+        if self.fan is not None and state.fan != self.fan:
+            mismatches.append(f"fan (expected={self.fan}, got={state.fan})")
+        if (
+            self.vertical_vane is not None
+            and state.vertical_vane != self.vertical_vane
+        ):
+            mismatches.append(
+                f"vertical_vane (expected={self.vertical_vane}, got={state.vertical_vane})"
+            )
+        if (
+            self.horizontal_vane is not None
+            and state.horizontal_vane != self.horizontal_vane
+        ):
+            mismatches.append(
+                f"horizontal_vane (expected={self.horizontal_vane}, "
+                f"got={state.horizontal_vane})"
+            )
+        if self.preset is not None and state.preset_mode != self.preset:
+            mismatches.append(
+                f"preset (expected={self.preset}, got={state.preset_mode})"
+            )
+        if self.nanoe is not None and state.nanoe != self.nanoe:
+            mismatches.append(f"nanoe (expected={self.nanoe}, got={state.nanoe})")
+        if self.alone_nanoe is not None and state.alone_nanoe != self.alone_nanoe:
+            mismatches.append(
+                f"alone_nanoe (expected={self.alone_nanoe}, got={state.alone_nanoe})"
+            )
+        if (
+            self.illumination is not None
+            and not (0xC101 not in state.properties and 0xC101 in allow_omitted_epcs)
+            and state.illumination != self.illumination
+        ):
+            mismatches.append(
+                f"illumination (expected={self.illumination}, got={state.illumination})"
+            )
+        if (
+            self.aux_heat is not None
+            and not (0x6C01 not in state.properties and 0x6C01 in allow_omitted_epcs)
+            and state.aux_heat != self.aux_heat
+        ):
+            mismatches.append(
+                f"aux_heat (expected={self.aux_heat}, got={state.aux_heat})"
+            )
+        return mismatches
+
     def matches(
         self,
         state: ConfirmedState,
@@ -229,37 +297,8 @@ class CommandIntent:
     ) -> bool:
         """Return whether confirmed state satisfies every declared field."""
 
-        illumination_matches = (
-            self.illumination is None
-            or (0xC101 not in state.properties and 0xC101 in allow_omitted_epcs)
-            or state.illumination == self.illumination
-        )
-        aux_heat_matches = (
-            self.aux_heat is None
-            or (0x6C01 not in state.properties and 0x6C01 in allow_omitted_epcs)
-            or state.aux_heat == self.aux_heat
-        )
-        return (
-            (self.power is None or state.power is self.power)
-            and (self.mode is None or state.mode == self.mode)
-            and (
-                self.target_temperature is None
-                or state.target_temperature == float(self.target_temperature)
-            )
-            and (self.fan is None or state.fan == self.fan)
-            and (
-                self.vertical_vane is None
-                or state.vertical_vane == self.vertical_vane
-            )
-            and (
-                self.horizontal_vane is None
-                or state.horizontal_vane == self.horizontal_vane
-            )
-            and (self.preset is None or state.preset_mode == self.preset)
-            and (self.nanoe is None or state.nanoe == self.nanoe)
-            and (self.alone_nanoe is None or state.alone_nanoe == self.alone_nanoe)
-            and illumination_matches
-            and aux_heat_matches
+        return not self.describe_mismatches(
+            state, allow_omitted_epcs=allow_omitted_epcs
         )
 
 

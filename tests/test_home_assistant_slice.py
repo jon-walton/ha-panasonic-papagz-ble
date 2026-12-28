@@ -1845,7 +1845,9 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
         await coordinator.async_refresh()
         entity = PAPAGZNanoeSwitch(coordinator)
 
-        with self.assertRaisesRegex(HomeAssistantError, "without a matching A1"):
+        with self.assertRaisesRegex(
+            HomeAssistantError, r"none matched: nanoe \(expected=False, got=True\)"
+        ):
             await entity.async_turn_off()
 
         self.assertTrue(entity.is_on)
@@ -2362,7 +2364,9 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
         )
         await coordinator.async_refresh()
 
-        with self.assertRaisesRegex(HomeAssistantError, "without a matching A1"):
+        with self.assertRaisesRegex(
+            HomeAssistantError, r"none matched: power \(expected=False, got=True\)"
+        ):
             await PAPAGZClimate(coordinator).async_set_swing_mode("swing")
 
         self.assertFalse(coordinator.data.state.power)
@@ -2833,7 +2837,7 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
 
                         if unconfirmed:
                             with self.assertRaisesRegex(
-                                HomeAssistantError, "without a matching A1"
+                                HomeAssistantError, r"none matched: aux_heat"
                             ):
                                 await request(entity)
                         else:
@@ -3007,7 +3011,9 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
         await coordinator.async_refresh()
         climate = PAPAGZClimate(coordinator)
 
-        with self.assertRaisesRegex(HomeAssistantError, "without a matching A1"):
+        with self.assertRaisesRegex(
+            HomeAssistantError, r"none matched: power \(expected=True, got=False\)"
+        ):
             await climate.async_set_hvac_mode(HVACMode.FAN_ONLY)
 
         self.assertEqual(len(transport.writes), 1)
@@ -3033,7 +3039,9 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
         )
         await coordinator.async_refresh()
 
-        with self.assertRaisesRegex(HomeAssistantError, "without a matching A1"):
+        with self.assertRaisesRegex(
+            HomeAssistantError, r"none matched: power \(expected=True, got=False\)"
+        ):
             await PAPAGZNanoeSwitch(coordinator).async_turn_off()
 
         self.assertEqual(
@@ -3070,7 +3078,9 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
         await coordinator.async_refresh()
         entity = PAPAGZClimate(coordinator)
 
-        with self.assertRaisesRegex(HomeAssistantError, "without a matching A1"):
+        with self.assertRaisesRegex(
+            HomeAssistantError, r"none matched: fan \(expected=quiet, got=auto\)"
+        ):
             await entity.async_set_preset_mode("sleep")
 
         self.assertEqual(entity.preset_mode, "none")
@@ -3778,7 +3788,9 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
         entity = PAPAGZClimate(coordinator)
 
         with self.assertLogs("custom_components.panasonic_papagz_ble.client", level="WARNING") as logs:
-            with self.assertRaisesRegex(HomeAssistantError, "without a matching A1"):
+            with self.assertRaisesRegex(
+                HomeAssistantError, r"none matched: power \(expected=True, got=False\)"
+            ):
                 await entity.async_turn_on()
 
         self.assertFalse(coordinator.data.state.power)
@@ -3801,7 +3813,9 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
         entity = PAPAGZClimate(coordinator)
 
         for _attempt in range(3):
-            with self.assertRaisesRegex(HomeAssistantError, "without a matching A1"):
+            with self.assertRaisesRegex(
+                HomeAssistantError, r"none matched: power \(expected=True, got=False\)"
+            ):
                 await entity.async_turn_on()
 
         self.assertFalse(coordinator.data.state.power)
