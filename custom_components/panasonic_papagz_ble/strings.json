@@ -1,4 +1,15 @@
 {
+  "options": {
+    "step": {
+      "init": {
+        "title": "Command feedback",
+        "description": "Choose whether this air conditioner beeps when Home Assistant sends a command. Other air conditioners keep their own setting.",
+        "data": {
+          "beep_on_command": "Beep when sending a command"
+        }
+      }
+    }
+  },
   "config": {
     "abort": {
       "already_configured": "This air conditioner is already configured.",

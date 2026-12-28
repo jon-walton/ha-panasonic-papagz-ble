@@ -6,12 +6,12 @@ import asyncio
 from dataclasses import dataclass, replace
 from datetime import timedelta
 import logging
-from typing import Any
+from typing import Any, Callable
 
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .client import AirConditionerSnapshot, PapagzClient, PapagzClientError
-from .const import DOMAIN
+from .const import DEFAULT_BEEP_ON_COMMAND, DOMAIN
 from .protocol import HvacMode, ProtocolError, encode_command
 
 _LOGGER = logging.getLogger(__name__)
@@ -63,6 +63,7 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
         *,
         client: PapagzClient | None = None,
         command_coalesce_delay: float = 0.25,
+        beep_on_command: bool | Callable[[], bool] = DEFAULT_BEEP_ON_COMMAND,
     ) -> None:
         super().__init__(
             hass,
@@ -73,6 +74,7 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
         self.address = address
         self.client = client or PapagzClient(address=address, hass=hass)
         self._command_coalesce_delay = command_coalesce_delay
+        self._beep_on_command = beep_on_command
         self._pending_patch = _CommandPatch()
         self._pending_command_waiters: list[asyncio.Future[None]] = []
         self._command_patch_lock = asyncio.Lock()
@@ -185,7 +187,11 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
                             power=patch.power,
                             mode=patch.mode,
                             target_temperature=patch.target_temperature,
-                            beep=True,
+                            beep=(
+                                self._beep_on_command()
+                                if callable(self._beep_on_command)
+                                else self._beep_on_command
+                            ),
                         )
                     except ProtocolError as exc:
                         raise CommandValidationError(str(exc)) from exc
