@@ -4,6 +4,19 @@
       "rescan": {
         "name": "Rescan BLE route"
       }
+    },
+    "binary_sensor": {
+      "fault": {
+        "name": "Fault"
+      }
+    },
+    "sensor": {
+      "fault_code": {
+        "name": "Fault code"
+      },
+      "humidity": {
+        "name": "Humidity"
+      }
     }
   },
   "options": {

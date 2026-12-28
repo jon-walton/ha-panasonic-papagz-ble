@@ -163,6 +163,7 @@ class ConfirmedState:
     fault_active: bool | None
     error_code: str | None
     run_forbidden: int | None
+    humidity: int | None
     properties: dict[int, bytes]
     unknown_properties: dict[int, bytes]
 
@@ -274,7 +275,17 @@ _HORIZONTAL_VANE = {
     0x41: VanePosition.FAR_RIGHT,
     0x61: VanePosition.WIDE,
 }
-_KNOWN_STATE_EPCS = {0x8000, 0xB000, 0xB300, 0xA000, 0xF401, 0x0D01, 0x8800, 0x8400}
+_KNOWN_STATE_EPCS = {
+    0x8000,
+    0xB000,
+    0xB300,
+    0xA000,
+    0xF401,
+    0x0D01,
+    0x8800,
+    0x8400,
+    0x7A01,
+}
 
 
 def _decode_tlvs(payload: bytes, declared_count: int) -> dict[int, bytes]:
@@ -361,6 +372,24 @@ def _decode_diagnostics(properties: dict[int, bytes]) -> tuple[bool | None, str 
     return fault_active, error_code, error_value[9]
 
 
+def _decode_humidity(properties: dict[int, bytes]) -> int | None:
+    value = properties.get(0x7A01)
+    if value is None:
+        return None
+    if len(value) != 1:
+        raise MalformedFrameError(
+            f"humidity property 0x7A01 must be 1 byte, got {len(value)}"
+        )
+    raw = value[0]
+    if raw == 0xFF:
+        return None
+    if raw > 100:
+        raise MalformedFrameError(
+            f"humidity property 0x7A01 has unsupported value 0x{raw:02X}"
+        )
+    return raw
+
+
 def decode_confirmed_state(frame: bytes | bytearray | memoryview) -> ConfirmedState:
     """Decode a complete confirmed-state (``0xA1``) indication."""
 
@@ -388,6 +417,7 @@ def decode_confirmed_state(frame: bytes | bytearray | memoryview) -> ConfirmedSt
         fault_active=fault_active,
         error_code=error_code,
         run_forbidden=run_forbidden,
+        humidity=_decode_humidity(properties),
         properties=properties,
         unknown_properties={
             epc: value for epc, value in properties.items() if epc not in _KNOWN_STATE_EPCS

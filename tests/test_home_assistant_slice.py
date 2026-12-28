@@ -15,15 +15,30 @@ class FakeDataUpdateCoordinator:
     def __init__(self, _hass, _logger, **kwargs) -> None:
         self.data = None
         self.update_interval = kwargs.get("update_interval")
+        self._listeners = []
 
     async def async_refresh(self) -> None:
         self.data = await self._async_update_data()
+        self.async_update_listeners()
+
+    def async_add_listener(self, listener, *, context=None):
+        self._listeners.append(listener)
+
+        def remove() -> None:
+            self._listeners.remove(listener)
+
+        return remove
+
+    def async_update_listeners(self) -> None:
+        for listener in list(self._listeners):
+            listener()
 
     async def async_config_entry_first_refresh(self) -> None:
         await self.async_refresh()
 
     def async_set_updated_data(self, data) -> None:
         self.data = data
+        self.async_update_listeners()
 
 
 class FakeCoordinatorEntity:
@@ -43,6 +58,14 @@ class FakeClimateEntity:
 
 
 class FakeButtonEntity:
+    pass
+
+
+class FakeBinarySensorEntity:
+    pass
+
+
+class FakeSensorEntity:
     pass
 
 
@@ -68,6 +91,22 @@ class UnitOfTemperature:
     CELSIUS = "°C"
 
 
+class EntityCategory:
+    DIAGNOSTIC = "diagnostic"
+
+
+class BinarySensorDeviceClass:
+    PROBLEM = "problem"
+
+
+class SensorDeviceClass:
+    HUMIDITY = "humidity"
+
+
+class SensorStateClass:
+    MEASUREMENT = "measurement"
+
+
 if "homeassistant" not in sys.modules:
     modules = {
         "homeassistant": ModuleType("homeassistant"),
@@ -80,11 +119,16 @@ if "homeassistant" not in sys.modules:
         ),
         "homeassistant.components": ModuleType("homeassistant.components"),
         "homeassistant.components.button": ModuleType("homeassistant.components.button"),
+        "homeassistant.components.binary_sensor": ModuleType(
+            "homeassistant.components.binary_sensor"
+        ),
+        "homeassistant.components.sensor": ModuleType("homeassistant.components.sensor"),
         "homeassistant.components.climate": ModuleType("homeassistant.components.climate"),
         "homeassistant.components.climate.const": ModuleType(
             "homeassistant.components.climate.const"
         ),
         "homeassistant.const": ModuleType("homeassistant.const"),
+        "homeassistant.helpers.entity": ModuleType("homeassistant.helpers.entity"),
         "voluptuous": ModuleType("voluptuous"),
     }
 
@@ -180,13 +224,27 @@ if "homeassistant" not in sys.modules:
     )
     modules["homeassistant.helpers.update_coordinator"].UpdateFailed = RuntimeError
     modules["homeassistant.components.button"].ButtonEntity = FakeButtonEntity
+    modules["homeassistant.components.binary_sensor"].BinarySensorEntity = (
+        FakeBinarySensorEntity
+    )
+    modules["homeassistant.components.binary_sensor"].BinarySensorDeviceClass = (
+        BinarySensorDeviceClass
+    )
+    modules["homeassistant.components.sensor"].SensorEntity = FakeSensorEntity
+    modules["homeassistant.components.sensor"].SensorDeviceClass = SensorDeviceClass
+    modules["homeassistant.components.sensor"].SensorStateClass = SensorStateClass
     modules["homeassistant.components.climate"].ClimateEntity = FakeClimateEntity
     modules["homeassistant.components.climate.const"].ClimateEntityFeature = ClimateEntityFeature
     modules["homeassistant.components.climate.const"].HVACMode = HVACMode
     modules["homeassistant.const"].UnitOfTemperature = UnitOfTemperature
+    modules["homeassistant.const"].PERCENTAGE = "%"
     modules["homeassistant.const"].Platform = SimpleNamespace(
-        CLIMATE="climate", BUTTON="button"
+        CLIMATE="climate",
+        BUTTON="button",
+        BINARY_SENSOR="binary_sensor",
+        SENSOR="sensor",
     )
+    modules["homeassistant.helpers.entity"].EntityCategory = EntityCategory
     sys.modules.update(modules)
 
 
@@ -203,6 +261,14 @@ from custom_components.panasonic_papagz_ble.coordinator import PAPAGZCoordinator
 from custom_components.panasonic_papagz_ble.discovery import async_discover_papagz  # noqa: E402
 from custom_components.panasonic_papagz_ble.button import PAPAGZRescanButton  # noqa: E402
 from custom_components.panasonic_papagz_ble.climate import PAPAGZClimate  # noqa: E402
+from custom_components.panasonic_papagz_ble.binary_sensor import (  # noqa: E402
+    PAPAGZFaultBinarySensor,
+)
+from custom_components.panasonic_papagz_ble.sensor import (  # noqa: E402
+    PAPAGZFaultCodeSensor,
+    PAPAGZHumiditySensor,
+    async_setup_entry as async_setup_diagnostic_sensors,
+)
 from custom_components.panasonic_papagz_ble.protocol import Identity  # noqa: E402
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError  # noqa: E402
 B1 = bytes.fromhex(
@@ -217,6 +283,11 @@ A1 = bytes.fromhex(
     "c1010100c4010100c80103000168c90103000168f201022000f4010141"
 )
 A1_OFF = A1.replace(bytes.fromhex("80000130"), bytes.fromhex("80000131"))
+
+
+def with_humidity(frame: bytes, raw: int) -> bytes:
+    payload = frame[3:] + bytes.fromhex("7a0101") + bytes((raw,))
+    return bytes((0xA1, len(payload), frame[2] + 1)) + payload
 
 
 def b1_for(dev_id: str) -> bytes:
@@ -484,8 +555,11 @@ class ConfigFlowTests(unittest.IsolatedAsyncioTestCase):
                 await never_finishes.wait()
 
         class FakeConfigEntries:
-            async def async_forward_entry_setups(self, _entry, _platforms) -> None:
-                pass
+            def __init__(self) -> None:
+                self.platforms = None
+
+            async def async_forward_entry_setups(self, _entry, platforms) -> None:
+                self.platforms = platforms
 
         hass = SimpleNamespace(
             data={},
@@ -512,6 +586,10 @@ class ConfigFlowTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(await asyncio.wait_for(async_setup_entry(hass, entry), 0.05))
 
         coordinator = hass.data["panasonic_papagz_ble"]["entry-one"]
+        self.assertEqual(
+            hass.config_entries.platforms,
+            ("climate", "button", "binary_sensor", "sensor"),
+        )
         self.assertFalse(coordinator.initial_refresh_task.done())
         coordinator.initial_refresh_task.cancel()
 
@@ -536,6 +614,123 @@ async def _resolved(value):
 
 
 class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
+    async def test_fault_diagnostics_expose_confirmed_problem_and_decoded_code(self) -> None:
+        faulty = A1.replace(
+            bytes.fromhex("84000a2a00000b010000000000"),
+            bytes.fromhex("84000a2a00000b010048313100"),
+        ).replace(bytes.fromhex("88000142"), bytes.fromhex("88000141"))
+        transports = iter((DiscoveryGatt((B1, A1)), DiscoveryGatt((B1, faulty))))
+
+        async def connector(*_args, **_kwargs):
+            return next(transports)
+
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=connector,
+                indication_timeout=0.01,
+            ),
+        )
+        await coordinator.async_refresh()
+
+        fault = PAPAGZFaultBinarySensor(coordinator)
+        code = PAPAGZFaultCodeSensor(coordinator)
+        self.assertFalse(fault.is_on)
+        self.assertEqual(code.native_value, "OK")
+
+        await coordinator.async_refresh()
+
+        self.assertTrue(fault.is_on)
+        self.assertEqual(code.native_value, "H11")
+        self.assertEqual(fault.entity_category, EntityCategory.DIAGNOSTIC)
+        self.assertEqual(code.entity_category, EntityCategory.DIAGNOSTIC)
+        self.assertEqual(fault.device_class, BinarySensorDeviceClass.PROBLEM)
+        self.assertEqual(fault.unique_id, "B812DAFA44CC_0900_CS-Y18KT10N_fault")
+        self.assertEqual(
+            code.unique_id, "B812DAFA44CC_0900_CS-Y18KT10N_fault_code"
+        )
+        self.assertEqual(fault.device_info, code.device_info)
+        self.assertEqual(
+            fault.device_info["identifiers"],
+            {("panasonic_papagz_ble", "B812DAFA44CC_0900_CS-Y18KT10N")},
+        )
+        self.assertTrue(fault.available)
+
+    async def test_humidity_is_added_once_after_a_valid_confirmed_observation(self) -> None:
+        transports = iter((
+            DiscoveryGatt((B1, A1)),
+            DiscoveryGatt((B1, with_humidity(A1, 0xFF))),
+            DiscoveryGatt((B1, with_humidity(A1, 37))),
+            DiscoveryGatt((B1, with_humidity(A1, 52))),
+            DiscoveryGatt((B1, with_humidity(A1, 0xFF))),
+            OSError("first failure"),
+            OSError("second failure"),
+            OSError("third failure"),
+        ))
+
+        async def connector(*_args, **_kwargs):
+            outcome = next(transports)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=connector,
+                indication_timeout=0.01,
+            ),
+        )
+        await coordinator.async_refresh()
+        added: list[list[object]] = []
+
+        await async_setup_diagnostic_sensors(
+            SimpleNamespace(data={"panasonic_papagz_ble": {"entry-one": coordinator}}),
+            SimpleNamespace(entry_id="entry-one"),
+            lambda entities: added.extend([list(entities)]),
+        )
+
+        self.assertEqual(len(added[0]), 1)
+        self.assertIsInstance(added[0][0], PAPAGZFaultCodeSensor)
+        self.assertEqual(added[0][0].native_value, "OK")
+
+        await coordinator.async_refresh()
+        self.assertEqual(len(added), 1)
+
+        await coordinator.async_refresh()
+        self.assertEqual(len(added), 2)
+        humidity = added[1][0]
+        self.assertIsInstance(humidity, PAPAGZHumiditySensor)
+        self.assertEqual(humidity.native_value, 37)
+        self.assertEqual(humidity.native_unit_of_measurement, "%")
+        self.assertEqual(humidity.device_class, SensorDeviceClass.HUMIDITY)
+        self.assertEqual(humidity.state_class, SensorStateClass.MEASUREMENT)
+        self.assertEqual(humidity.entity_category, EntityCategory.DIAGNOSTIC)
+        self.assertEqual(
+            humidity.unique_id, "B812DAFA44CC_0900_CS-Y18KT10N_humidity"
+        )
+
+        await coordinator.async_refresh()
+        self.assertEqual(len(added), 2)
+        self.assertEqual(humidity.native_value, 52)
+        self.assertTrue(humidity.available)
+
+        await coordinator.async_refresh()
+        self.assertEqual(len(added), 2)
+        self.assertIsNone(humidity.native_value)
+
+        for failure_number in range(1, 4):
+            with self.subTest(failure_number=failure_number):
+                with self.assertRaises(RuntimeError):
+                    await coordinator.async_refresh()
+                self.assertEqual(humidity.available, failure_number < 3)
+
     async def test_power_on_writes_beep_enabled_frame_and_commits_matching_confirmation(self) -> None:
         transport = ControlGatt(initial_state=A1_OFF, confirmations=(A1,))
         coordinator = PAPAGZCoordinator(
@@ -1762,6 +1957,21 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
             translation["entity"]["button"]["rescan"]["name"],
             "Rescan BLE route",
         )
+        expected_diagnostics = {
+            "fault": "Fault",
+            "fault_code": "Fault code",
+            "humidity": "Humidity",
+        }
+        for translation_document in (strings, translation):
+            self.assertEqual(
+                translation_document["entity"]["binary_sensor"]["fault"]["name"],
+                expected_diagnostics["fault"],
+            )
+            for key in ("fault_code", "humidity"):
+                self.assertEqual(
+                    translation_document["entity"]["sensor"][key]["name"],
+                    expected_diagnostics[key],
+                )
         friendly_label = "Beep when sending a command"
         self.assertEqual(
             strings["options"]["step"]["init"]["data"]["beep_on_command"],
