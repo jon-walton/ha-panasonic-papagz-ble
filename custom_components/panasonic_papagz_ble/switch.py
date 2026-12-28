@@ -5,9 +5,9 @@ from __future__ import annotations
 from typing import Any
 
 from homeassistant.components.switch import SwitchEntity
-from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+
 from .const import DOMAIN
-from .coordinator import CommandValidationError, PAPAGZCoordinator
+from .coordinator import PAPAGZCoordinator
 from .entity import PAPAGZCoordinatorEntity, add_entities_once_when_ready
 from .protocol import CommandIntent, HvacMode
 
@@ -16,10 +16,11 @@ async def async_setup_entry(hass: Any, entry: Any, async_add_entities: Any) -> N
     """Add only the feature switches declared by the confirmed capability set."""
 
     coordinator: PAPAGZCoordinator = hass.data[DOMAIN][entry.entry_id]
-    def feature_entities() -> list[PAPAGZFeatureSwitch]:
+
+    def feature_entities() -> list[PAPAGZCoordinatorEntity]:
         if coordinator.data is None:
             return []
-        entities: list[PAPAGZFeatureSwitch] = []
+        entities: list[PAPAGZCoordinatorEntity] = []
         capabilities = coordinator.data.capabilities
         if capabilities.supports_nanoe:
             entities.append(PAPAGZNanoeSwitch(coordinator))
@@ -37,23 +38,7 @@ async def async_setup_entry(hass: Any, entry: Any, async_add_entities: Any) -> N
     )
 
 
-class PAPAGZFeatureSwitch(PAPAGZCoordinatorEntity, SwitchEntity):
-    """Base confirmed-state feature switch on the existing air conditioner."""
-
-    async def _async_write(self, intent: CommandIntent) -> None:
-        """Run one feature command through the shared coordinator path."""
-
-        try:
-            await self.coordinator.async_write_command(intent)
-        except CommandValidationError as exc:
-            raise ServiceValidationError(str(exc)) from exc
-        except HomeAssistantError:
-            raise
-        except Exception as exc:
-            raise HomeAssistantError(f"PAPAGZ command failed: {exc}") from exc
-
-
-class PAPAGZNanoeSwitch(PAPAGZFeatureSwitch):
+class PAPAGZNanoeSwitch(PAPAGZCoordinatorEntity, SwitchEntity):
     """Expose nanoeX as active operation, including standalone operation."""
 
     _attr_translation_key = "nanoex"
@@ -75,15 +60,15 @@ class PAPAGZNanoeSwitch(PAPAGZFeatureSwitch):
     async def async_turn_on(self, **_kwargs: Any) -> None:
         """Start normal or standalone nanoeX operation by confirmed state."""
 
-        await self._async_write(CommandIntent(nanoe=True))
+        await self._async_write_command(CommandIntent(nanoe=True))
 
     async def async_turn_off(self, **_kwargs: Any) -> None:
         """Stop normal or standalone nanoeX operation by confirmed state."""
 
-        await self._async_write(CommandIntent(nanoe=False))
+        await self._async_write_command(CommandIntent(nanoe=False))
 
 
-class PAPAGZIlluminationSwitch(PAPAGZFeatureSwitch):
+class PAPAGZIlluminationSwitch(PAPAGZCoordinatorEntity, SwitchEntity):
     """Expose confirmed panel-illumination state."""
 
     _attr_translation_key = "illumination"
@@ -102,15 +87,15 @@ class PAPAGZIlluminationSwitch(PAPAGZFeatureSwitch):
     async def async_turn_on(self, **_kwargs: Any) -> None:
         """Enable panel illumination and wait for matching A1 state."""
 
-        await self._async_write(CommandIntent(illumination=True))
+        await self._async_write_command(CommandIntent(illumination=True))
 
     async def async_turn_off(self, **_kwargs: Any) -> None:
         """Disable panel illumination and wait for matching A1 state."""
 
-        await self._async_write(CommandIntent(illumination=False))
+        await self._async_write_command(CommandIntent(illumination=False))
 
 
-class PAPAGZAuxHeatSwitch(PAPAGZFeatureSwitch):
+class PAPAGZAuxHeatSwitch(PAPAGZCoordinatorEntity, SwitchEntity):
     """Expose Auxiliary Heat only while confirmed state is in Heat mode."""
 
     _attr_translation_key = "aux_heat"
@@ -141,9 +126,9 @@ class PAPAGZAuxHeatSwitch(PAPAGZFeatureSwitch):
     async def async_turn_on(self, **_kwargs: Any) -> None:
         """Enable Auxiliary Heat; Heat mode is validated after coalescing."""
 
-        await self._async_write(CommandIntent(aux_heat=True))
+        await self._async_write_command(CommandIntent(aux_heat=True))
 
     async def async_turn_off(self, **_kwargs: Any) -> None:
         """Disable Auxiliary Heat; Heat mode is validated after coalescing."""
 
-        await self._async_write(CommandIntent(aux_heat=False))
+        await self._async_write_command(CommandIntent(aux_heat=False))

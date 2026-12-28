@@ -11,7 +11,7 @@ from homeassistant.components.binary_sensor import (
 
 from .const import DOMAIN
 from .coordinator import PAPAGZCoordinator
-from .diagnostic_entity import PAPAGZDiagnosticEntity
+from .entity import PAPAGZDiagnosticEntity
 
 
 async def async_setup_entry(hass: Any, entry: Any, async_add_entities: Any) -> None:
@@ -37,9 +37,3 @@ class PAPAGZFaultBinarySensor(PAPAGZDiagnosticEntity, BinarySensorEntity):
         if self.coordinator.data is None:
             return None
         return self.coordinator.data.state.fault_active
-
-    @property
-    def device_class(self) -> BinarySensorDeviceClass:
-        """Use Home Assistant's problem semantics."""
-
-        return self._attr_device_class

@@ -7,11 +7,11 @@ from typing import Any
 from homeassistant.components.climate import ClimateEntity
 from homeassistant.components.climate.const import ClimateEntityFeature, HVACMode
 from homeassistant.const import UnitOfTemperature
-from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
-from homeassistant.helpers.update_coordinator import CoordinatorEntity
+from homeassistant.exceptions import ServiceValidationError
 
 from .const import DOMAIN
-from .coordinator import CommandValidationError, PAPAGZCoordinator
+from .coordinator import PAPAGZCoordinator
+from .entity import PAPAGZCoordinatorEntity
 from .protocol import CommandIntent, FanMode, HvacMode, PresetMode, VanePosition
 
 _HA_HVAC_MODES = {
@@ -31,10 +31,9 @@ async def async_setup_entry(hass: Any, entry: Any, async_add_entities: Any) -> N
     async_add_entities([PAPAGZClimate(coordinator)])
 
 
-class PAPAGZClimate(CoordinatorEntity[PAPAGZCoordinator], ClimateEntity):
+class PAPAGZClimate(PAPAGZCoordinatorEntity, ClimateEntity):
     """Expose and control confirmed PAPAGZ climate and airflow state."""
 
-    _attr_has_entity_name = True
     _attr_name = None
     _attr_translation_key = "papagz"
     _attr_supported_features = ClimateEntityFeature(
@@ -56,16 +55,6 @@ class PAPAGZClimate(CoordinatorEntity[PAPAGZCoordinator], ClimateEntity):
 
     def __init__(self, coordinator: PAPAGZCoordinator) -> None:
         super().__init__(coordinator)
-        identity = coordinator.identity
-        if identity is None:
-            raise ValueError("PAPAGZ coordinator has no entry identity")
-        self._attr_unique_id = identity.dev_id
-        self._attr_device_info = {
-            "identifiers": {(DOMAIN, identity.dev_id)},
-            "manufacturer": "Panasonic",
-            "model": identity.model,
-            "name": identity.display_name,
-        }
         # The first public climate slice intentionally advertises only the
         # hardware-verified whole-degree CS-Y18KT10N behavior.
         self._attr_target_temperature_step = 1.0
@@ -84,42 +73,6 @@ class PAPAGZClimate(CoordinatorEntity[PAPAGZCoordinator], ClimateEntity):
             if len(self.coordinator.data.capabilities.preset_modes) > 1:
                 features |= ClimateEntityFeature.PRESET_MODE
         return features
-
-    @property
-    def unique_id(self) -> str:
-        """Return the DevID-backed entity unique ID."""
-
-        return self._attr_unique_id
-
-    @property
-    def hvac_modes(self) -> list[HVACMode]:
-        """Return the supported confirmed-state modes."""
-
-        return list(self._attr_hvac_modes)
-
-    @property
-    def min_temp(self) -> float:
-        """Return the verified lower target-temperature bound."""
-
-        return self._attr_min_temp
-
-    @property
-    def max_temp(self) -> float:
-        """Return the verified upper target-temperature bound."""
-
-        return self._attr_max_temp
-
-    @property
-    def target_temperature_step(self) -> float:
-        """Return the verified whole-degree step."""
-
-        return self._attr_target_temperature_step
-
-    @property
-    def available(self) -> bool:
-        """Use the coordinator's three-failure availability policy."""
-
-        return self.coordinator.available
 
     @property
     def hvac_mode(self) -> HVACMode | None:
@@ -220,53 +173,21 @@ class PAPAGZClimate(CoordinatorEntity[PAPAGZCoordinator], ClimateEntity):
 
         return None
 
-    async def _async_write(
-        self,
-        *,
-        power: bool | None = None,
-        mode: HvacMode | None = None,
-        target_temperature: int | float | None = None,
-        fan: FanMode | None = None,
-        vertical_vane: VanePosition | None = None,
-        horizontal_vane: VanePosition | None = None,
-        preset: PresetMode | None = None,
-    ) -> None:
-        """Run one command transaction, surfacing transport failures to HA."""
-
-        try:
-            await self.coordinator.async_write_command(
-                CommandIntent(
-                    power=power,
-                    mode=mode,
-                    target_temperature=target_temperature,
-                    fan=fan,
-                    vertical_vane=vertical_vane,
-                    horizontal_vane=horizontal_vane,
-                    preset=preset,
-                )
-            )
-        except CommandValidationError as exc:
-            raise ServiceValidationError(str(exc)) from exc
-        except HomeAssistantError:
-            raise
-        except Exception as exc:
-            raise HomeAssistantError(f"PAPAGZ command failed: {exc}") from exc
-
     async def async_turn_on(self, **_kwargs: Any) -> None:
         """Power on the air conditioner and wait for confirmed state."""
 
-        await self._async_write(power=True)
+        await self._async_write_command(CommandIntent(power=True))
 
     async def async_turn_off(self, **_kwargs: Any) -> None:
         """Power off the air conditioner and wait for confirmed state."""
 
-        await self._async_write(power=False)
+        await self._async_write_command(CommandIntent(power=False))
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
         """Set a running mode, or turn the air conditioner off."""
 
         if hvac_mode == HVACMode.OFF:
-            await self._async_write(power=False)
+            await self._async_write_command(CommandIntent(power=False))
             return
         try:
             mode = _HVAC_MODES_FROM_HA[hvac_mode]
@@ -274,14 +195,14 @@ class PAPAGZClimate(CoordinatorEntity[PAPAGZCoordinator], ClimateEntity):
             raise ServiceValidationError(
                 f"unsupported HVAC mode: {hvac_mode!r}"
             ) from exc
-        await self._async_write(mode=mode)
+        await self._async_write_command(CommandIntent(mode=mode))
 
     async def async_set_fan_mode(self, fan_mode: str) -> None:
         """Set a supported fan mode; power state is validated after coalescing."""
 
         if fan_mode not in self.fan_modes:
             raise ServiceValidationError(f"unsupported fan mode: {fan_mode!r}")
-        await self._async_write(fan=FanMode(fan_mode))
+        await self._async_write_command(CommandIntent(fan=FanMode(fan_mode)))
 
     async def async_set_swing_mode(self, swing_mode: str) -> None:
         """Set a supported vertical vane mode without changing confirmed power."""
@@ -290,7 +211,9 @@ class PAPAGZClimate(CoordinatorEntity[PAPAGZCoordinator], ClimateEntity):
             raise ServiceValidationError(
                 f"unsupported vertical swing mode: {swing_mode!r}"
             )
-        await self._async_write(vertical_vane=VanePosition(swing_mode))
+        await self._async_write_command(
+            CommandIntent(vertical_vane=VanePosition(swing_mode))
+        )
 
     async def async_set_swing_horizontal_mode(
         self, swing_horizontal_mode: str
@@ -301,7 +224,9 @@ class PAPAGZClimate(CoordinatorEntity[PAPAGZCoordinator], ClimateEntity):
             raise ServiceValidationError(
                 f"unsupported horizontal swing mode: {swing_horizontal_mode!r}"
             )
-        await self._async_write(horizontal_vane=VanePosition(swing_horizontal_mode))
+        await self._async_write_command(
+            CommandIntent(horizontal_vane=VanePosition(swing_horizontal_mode))
+        )
 
     async def async_set_preset_mode(self, preset_mode: str) -> None:
         """Set a comfort preset; mode and capability rules are validated post-coalesce."""
@@ -312,7 +237,7 @@ class PAPAGZClimate(CoordinatorEntity[PAPAGZCoordinator], ClimateEntity):
             raise ServiceValidationError(
                 f"unsupported preset mode: {preset_mode!r}"
             ) from exc
-        await self._async_write(preset=preset)
+        await self._async_write_command(CommandIntent(preset=preset))
 
     async def async_set_temperature(self, **kwargs: Any) -> None:
         """Set a whole-degree target, optionally with its HVAC mode."""
@@ -335,4 +260,6 @@ class PAPAGZClimate(CoordinatorEntity[PAPAGZCoordinator], ClimateEntity):
                 ) from exc
         # Fan-only validation happens after coalescing so a preceding pending
         # COOL/HEAT/etc. mode can make this otherwise-valid compound intent safe.
-        await self._async_write(mode=mode, target_temperature=temperature)
+        await self._async_write_command(
+            CommandIntent(mode=mode, target_temperature=temperature)
+        )

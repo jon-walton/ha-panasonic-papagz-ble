@@ -1,5 +1,6 @@
 import asyncio
 from datetime import timedelta
+from enum import IntFlag
 import json
 from pathlib import Path
 import sys
@@ -45,7 +46,50 @@ class FakeDataUpdateCoordinator:
         self.async_update_listeners()
 
 
-class FakeCoordinatorEntity:
+class FakeEntity:
+    _attr_has_entity_name = False
+    _attr_name = None
+    _attr_icon = None
+    _attr_translation_key = None
+    _attr_unique_id = None
+    _attr_device_info = None
+    _attr_entity_category = None
+    _attr_available = True
+
+    @property
+    def has_entity_name(self):
+        return self._attr_has_entity_name
+
+    @property
+    def name(self):
+        return self._attr_name
+
+    @property
+    def icon(self):
+        return self._attr_icon
+
+    @property
+    def translation_key(self):
+        return self._attr_translation_key
+
+    @property
+    def unique_id(self):
+        return self._attr_unique_id
+
+    @property
+    def device_info(self):
+        return self._attr_device_info
+
+    @property
+    def entity_category(self):
+        return self._attr_entity_category
+
+    @property
+    def available(self):
+        return self._attr_available
+
+
+class FakeCoordinatorEntity(FakeEntity):
     def __class_getitem__(cls, _item):
         return cls
 
@@ -53,28 +97,76 @@ class FakeCoordinatorEntity:
         self.coordinator = coordinator
 
 
-class FakeClimateEntity:
+class FakeClimateEntity(FakeEntity):
     _attr_supported_features = 0
+    _attr_hvac_modes = []
+    _attr_min_temp = 7.0
+    _attr_max_temp = 35.0
+    _attr_target_temperature_step = None
+    _attr_current_temperature = None
+    _attr_native_temperature_unit = None
+
+    @property
+    def supported_features(self):
+        return self._attr_supported_features
+
+    @property
+    def hvac_modes(self):
+        return self._attr_hvac_modes
+
+    @property
+    def min_temp(self):
+        return self._attr_min_temp
+
+    @property
+    def max_temp(self):
+        return self._attr_max_temp
+
+    @property
+    def target_temperature_step(self):
+        return self._attr_target_temperature_step
 
     @property
     def current_temperature(self):
-        return None
+        return self._attr_current_temperature
+
+    @property
+    def native_temperature_unit(self):
+        return self._attr_native_temperature_unit
 
 
-class FakeButtonEntity:
+class FakeButtonEntity(FakeEntity):
     pass
 
 
-class FakeSwitchEntity:
+class FakeSwitchEntity(FakeEntity):
     pass
 
 
-class FakeBinarySensorEntity:
-    pass
+class FakeBinarySensorEntity(FakeEntity):
+    _attr_device_class = None
+
+    @property
+    def device_class(self):
+        return self._attr_device_class
 
 
-class FakeSensorEntity:
-    pass
+class FakeSensorEntity(FakeEntity):
+    _attr_device_class = None
+    _attr_state_class = None
+    _attr_native_unit_of_measurement = None
+
+    @property
+    def device_class(self):
+        return self._attr_device_class
+
+    @property
+    def state_class(self):
+        return self._attr_state_class
+
+    @property
+    def native_unit_of_measurement(self):
+        return self._attr_native_unit_of_measurement
 
 
 class HVACMode:
@@ -86,7 +178,7 @@ class HVACMode:
     FAN_ONLY = "fan_only"
 
 
-class ClimateEntityFeature:
+class ClimateEntityFeature(IntFlag):
     TARGET_TEMPERATURE = 1
     TURN_ON = 2
     TURN_OFF = 4
@@ -94,10 +186,6 @@ class ClimateEntityFeature:
     SWING_MODE = 16
     SWING_HORIZONTAL_MODE = 32
     PRESET_MODE = 64
-    PRESET_MODE = 64
-
-    def __new__(cls, value):
-        return value
 
 
 class UnitOfTemperature:
@@ -203,7 +291,13 @@ if "homeassistant" not in sys.modules:
 
     class FakeOptionsFlow:
         def __init__(self) -> None:
-            self.config_entry = None
+            self.hass = None
+            self.handler = None
+            self._config_entry = None
+
+        @property
+        def config_entry(self):
+            return self._config_entry
 
         def async_show_form(self, *, step_id, data_schema):
             return {
@@ -212,7 +306,7 @@ if "homeassistant" not in sys.modules:
                 "data_schema": data_schema,
             }
 
-        def async_create_entry(self, *, title, data):
+        def async_create_entry(self, *, title="", data=None):
             return {"type": "create_entry", "title": title, "data": data}
 
     modules["homeassistant.config_entries"].ConfigFlow = FakeConfigFlow
@@ -283,10 +377,12 @@ from custom_components.panasonic_papagz_ble.diagnostics import (  # noqa: E402
     async_get_config_entry_diagnostics,
 )
 from custom_components.panasonic_papagz_ble.discovery import async_discover_papagz  # noqa: E402
+from custom_components.panasonic_papagz_ble.entity import PAPAGZCoordinatorEntity  # noqa: E402
 from custom_components.panasonic_papagz_ble.button import PAPAGZRescanButton  # noqa: E402
 from custom_components.panasonic_papagz_ble.climate import PAPAGZClimate  # noqa: E402
 from custom_components.panasonic_papagz_ble.switch import (  # noqa: E402
     PAPAGZAuxHeatSwitch,
+    PAPAGZIlluminationSwitch,
     PAPAGZNanoeSwitch,
 )
 from custom_components.panasonic_papagz_ble.binary_sensor import (  # noqa: E402
@@ -733,7 +829,9 @@ class ConfigFlowTests(unittest.IsolatedAsyncioTestCase):
         entry = SimpleNamespace(options={"beep_on_command": True})
         flow = PAPAGZConfigFlow.async_get_options_flow(entry)
         self.assertIsNone(flow.config_entry)
-        flow.config_entry = entry
+        with self.assertRaises(AttributeError):
+            flow.config_entry = entry
+        flow._config_entry = entry
 
         form = await flow.async_step_init()
 
@@ -1948,29 +2046,6 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(entity.preset_mode, "none")
         self.assertTrue(entity.supported_features & ClimateEntityFeature.PRESET_MODE)
 
-    async def test_climate_exposes_capability_derived_preset_modes(self) -> None:
-        transport = DiscoveryGatt((B1, A1))
-        coordinator = PAPAGZCoordinator(
-            None,
-            "address-one",
-            client=PapagzClient(
-                address="address-one",
-                ble_device=object(),
-                connector=lambda *_args, **_kwargs: _resolved(transport),
-                indication_timeout=0.01,
-            ),
-        )
-        await coordinator.async_refresh()
-
-        entity = PAPAGZClimate(coordinator)
-
-        self.assertEqual(
-            entity.preset_modes,
-            ["none", "boost", "sleep", "moist_cool"],
-        )
-        self.assertEqual(entity.preset_mode, "none")
-        self.assertTrue(entity.supported_features & ClimateEntityFeature.PRESET_MODE)
-
     async def test_missing_preset_epc_retains_last_confirmed_bit_without_raw_merge(self) -> None:
         sleep = A1.replace(bytes.fromhex("6d010100"), bytes.fromhex("6d010101"))
         omitted_sleep = without_epc(sleep, 0x6D01)
@@ -2978,7 +3053,7 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
 
             calls_before_edit = connector_calls
             options_flow = PAPAGZConfigFlow.async_get_options_flow(first_entry)
-            options_flow.config_entry = first_entry
+            options_flow._config_entry = first_entry
             options_result = await options_flow.async_step_init(
                 {"beep_on_command": False, "protocol_diagnostics": True}
             )
@@ -4396,6 +4471,80 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(entity.supported_features & ClimateEntityFeature.TARGET_TEMPERATURE)
         self.assertTrue(entity.supported_features & ClimateEntityFeature.TURN_ON)
         self.assertTrue(entity.supported_features & ClimateEntityFeature.TURN_OFF)
+
+    async def test_all_entities_share_coordinator_base_and_error_translation(self) -> None:
+        empty_coordinator = PAPAGZCoordinator(None, "address-one")
+        for entity_cls in (
+            PAPAGZClimate,
+            PAPAGZRescanButton,
+            PAPAGZNanoeSwitch,
+            PAPAGZIlluminationSwitch,
+            PAPAGZAuxHeatSwitch,
+            PAPAGZFaultBinarySensor,
+            PAPAGZFaultCodeSensor,
+            PAPAGZHumiditySensor,
+        ):
+            with self.assertRaises(ValueError):
+                entity_cls(empty_coordinator)
+
+        transport = DiscoveryGatt((B1, A1))
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(transport),
+                indication_timeout=0.01,
+            ),
+        )
+        await coordinator.async_refresh()
+
+        entities = [
+            PAPAGZClimate(coordinator),
+            PAPAGZRescanButton(coordinator),
+            PAPAGZNanoeSwitch(coordinator),
+            PAPAGZIlluminationSwitch(coordinator),
+            PAPAGZAuxHeatSwitch(coordinator),
+            PAPAGZFaultBinarySensor(coordinator),
+            PAPAGZFaultCodeSensor(coordinator),
+            PAPAGZHumiditySensor(coordinator),
+        ]
+        for entity in entities:
+            self.assertIsInstance(entity, PAPAGZCoordinatorEntity)
+            self.assertTrue(entity.available)
+            self.assertEqual(entity.device_info, entities[0].device_info)
+
+        self.assertEqual(entities[0].unique_id, "B812DAFA44CC_0900_CS-Y18KT10N")
+        self.assertEqual(entities[1].unique_id, "B812DAFA44CC_0900_CS-Y18KT10N_rescan")
+
+        with patch.object(
+            coordinator,
+            "async_write_command",
+            side_effect=CommandValidationError("bad intent"),
+        ):
+            with self.assertRaises(ServiceValidationError):
+                await entities[0].async_turn_on()
+            with self.assertRaises(ServiceValidationError):
+                await entities[2].async_turn_on()
+
+        with patch.object(
+            coordinator,
+            "async_write_command",
+            side_effect=RuntimeError("boom"),
+        ):
+            with self.assertRaises(HomeAssistantError):
+                await entities[0].async_turn_on()
+            with self.assertRaises(HomeAssistantError):
+                await entities[2].async_turn_on()
+
+        with patch.object(
+            coordinator,
+            "async_rescan",
+            side_effect=RuntimeError("scan boom"),
+        ):
+            with self.assertRaises(HomeAssistantError):
+                await entities[1].async_press()
 
     def test_manifest_has_connectable_bluetooth_variants_and_hacs_metadata(self) -> None:
         root = Path(__file__).parents[1]

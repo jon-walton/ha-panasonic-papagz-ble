@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any
 
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN
-from .coordinator import PAPAGZCoordinator
+from .coordinator import CommandValidationError, PAPAGZCoordinator, RescanError
+from .protocol import CommandIntent
 
 
 class PAPAGZCoordinatorEntity(CoordinatorEntity[PAPAGZCoordinator]):
@@ -16,12 +19,18 @@ class PAPAGZCoordinatorEntity(CoordinatorEntity[PAPAGZCoordinator]):
 
     _attr_has_entity_name = True
 
-    def __init__(self, coordinator: PAPAGZCoordinator, unique_suffix: str) -> None:
+    def __init__(
+        self, coordinator: PAPAGZCoordinator, unique_suffix: str | None = None
+    ) -> None:
         super().__init__(coordinator)
         identity = coordinator.identity
         if identity is None:
             raise ValueError("PAPAGZ coordinator has no entry identity")
-        self._attr_unique_id = f"{identity.dev_id}_{unique_suffix}"
+        self._attr_unique_id = (
+            identity.dev_id
+            if unique_suffix is None
+            else f"{identity.dev_id}_{unique_suffix}"
+        )
         self._attr_device_info = {
             "identifiers": {(DOMAIN, identity.dev_id)},
             "manufacturer": "Panasonic",
@@ -35,17 +44,37 @@ class PAPAGZCoordinatorEntity(CoordinatorEntity[PAPAGZCoordinator]):
 
         return self.coordinator.available
 
-    @property
-    def unique_id(self) -> str:
-        """Return the DevID-backed stable unique ID."""
+    async def _async_call_coordinator(
+        self,
+        action: Awaitable[Any],
+        *,
+        failure_prefix: str = "PAPAGZ command failed",
+    ) -> None:
+        """Run one coordinator action, translating domain errors for HA."""
 
-        return self._attr_unique_id
+        try:
+            await action
+        except CommandValidationError as exc:
+            raise ServiceValidationError(str(exc)) from exc
+        except RescanError as exc:
+            raise HomeAssistantError(str(exc)) from exc
+        except HomeAssistantError:
+            raise
+        except Exception as exc:
+            raise HomeAssistantError(f"{failure_prefix}: {exc}") from exc
 
-    @property
-    def device_info(self) -> dict:
-        """Attach to the existing air-conditioner device."""
+    async def _async_write_command(self, intent: CommandIntent) -> None:
+        """Run one command transaction through the shared coordinator path."""
 
-        return self._attr_device_info
+        await self._async_call_coordinator(
+            self.coordinator.async_write_command(intent)
+        )
+
+
+class PAPAGZDiagnosticEntity(PAPAGZCoordinatorEntity):
+    """Base confirmed-state diagnostic attached to the air conditioner."""
+
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
 
 
 def add_entities_once_when_ready(

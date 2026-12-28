@@ -13,8 +13,7 @@ from homeassistant.const import PERCENTAGE
 
 from .const import DOMAIN
 from .coordinator import PAPAGZCoordinator
-from .diagnostic_entity import PAPAGZDiagnosticEntity
-from .entity import add_entities_once_when_ready
+from .entity import PAPAGZDiagnosticEntity, add_entities_once_when_ready
 
 
 async def async_setup_entry(hass: Any, entry: Any, async_add_entities: Any) -> None:
@@ -25,14 +24,12 @@ async def async_setup_entry(hass: Any, entry: Any, async_add_entities: Any) -> N
 
     add_entities_once_when_ready(
         coordinator,
-        predicate=lambda: _has_valid_humidity(coordinator),
+        predicate=lambda: (
+            coordinator.data is not None and coordinator.data.state.humidity is not None
+        ),
         entities=lambda: [PAPAGZHumiditySensor(coordinator)],
         async_add_entities=async_add_entities,
     )
-
-
-def _has_valid_humidity(coordinator: PAPAGZCoordinator) -> bool:
-    return coordinator.data is not None and coordinator.data.state.humidity is not None
 
 
 class PAPAGZFaultCodeSensor(PAPAGZDiagnosticEntity, SensorEntity):
@@ -73,15 +70,3 @@ class PAPAGZHumiditySensor(PAPAGZDiagnosticEntity, SensorEntity):
         if self.coordinator.data is None:
             return None
         return self.coordinator.data.state.humidity
-
-    @property
-    def device_class(self) -> SensorDeviceClass:
-        return self._attr_device_class
-
-    @property
-    def state_class(self) -> SensorStateClass:
-        return self._attr_state_class
-
-    @property
-    def native_unit_of_measurement(self) -> str:
-        return self._attr_native_unit_of_measurement
