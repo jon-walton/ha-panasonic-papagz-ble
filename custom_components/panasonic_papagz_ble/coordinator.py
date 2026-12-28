@@ -116,6 +116,7 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
         client_factory: Callable[..., PapagzClient] | None = None,
         session_linger_seconds: float = 0.0,
         disconnect_cooldown: float = 0.0,
+        command_setup_attempts: int = 2,
     ) -> None:
         super().__init__(
             hass,
@@ -129,6 +130,7 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
         self._client_factory = client_factory or PapagzClient
         self._session_linger_seconds = session_linger_seconds
         self._disconnect_cooldown = disconnect_cooldown
+        self._command_setup_attempts = command_setup_attempts
         self._discovery_factory = discovery_factory or (
             lambda: async_discover_papagz(hass)
         )
@@ -138,6 +140,7 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
             expected_identity=expected_identity,
             session_linger_seconds=session_linger_seconds,
             disconnect_cooldown=disconnect_cooldown,
+            command_setup_attempts=command_setup_attempts,
         )
         self._rescan_task: asyncio.Task[None] | None = None
         self._command_coalesce_delay = command_coalesce_delay
@@ -493,6 +496,7 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
                         expected_identity=expected,
                         session_linger_seconds=self._session_linger_seconds,
                         disconnect_cooldown=self._disconnect_cooldown,
+                        command_setup_attempts=self._command_setup_attempts,
                     )
                     try:
                         snapshot = await candidate_client.async_read_snapshot(

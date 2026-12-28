@@ -344,16 +344,35 @@ class PapagzClient:
 
         try:
             deadline = asyncio.get_running_loop().time() + self._connect_timeout
-            transport = await self._connect(
-                self._resolve_ble_device(ble_device=ble_device)
-            )
+            try:
+                transport = await self._connect(
+                    self._resolve_ble_device(ble_device=ble_device)
+                )
+            except (PapagzClientError, ProtocolError, asyncio.CancelledError):
+                raise
+            except Exception as exc:
+                raise GattTransportError(
+                    f"PAPAGZ GATT connect failed for {self.address}: {exc}"
+                ) from exc
             remaining = max(0.0, deadline - asyncio.get_running_loop().time())
             try:
                 await start_indication_subscription(
                     transport, collection, timeout=remaining
                 )
                 notify_started = True
-                remaining = max(0.0, deadline - asyncio.get_running_loop().time())
+            except TimeoutError:
+                raise GattTransportError(
+                    f"PAPAGZ GATT setup for {self.address} exceeded "
+                    f"{self._connect_timeout:g}s"
+                ) from None
+            except (PapagzClientError, ProtocolError, asyncio.CancelledError):
+                raise
+            except Exception as exc:
+                raise GattTransportError(
+                    f"PAPAGZ GATT start_notify failed for {self.address}: {exc}"
+                ) from exc
+            remaining = max(0.0, deadline - asyncio.get_running_loop().time())
+            try:
                 capability_bytes = await asyncio.wait_for(
                     transport.read_gatt_char(READ_CHARACTERISTIC_UUID),
                     timeout=remaining,
@@ -363,6 +382,12 @@ class PapagzClient:
                     f"PAPAGZ GATT setup for {self.address} exceeded "
                     f"{self._connect_timeout:g}s"
                 ) from None
+            except (PapagzClientError, ProtocolError, asyncio.CancelledError):
+                raise
+            except Exception as exc:
+                raise GattTransportError(
+                    f"PAPAGZ GATT 0xB008 read failed for {self.address}: {exc}"
+                ) from exc
             capabilities = decode_capabilities(capability_bytes)
             try:
                 await collection.wait(self._indication_timeout)
@@ -472,12 +497,17 @@ class PapagzClient:
                     except Exception as exc:
                         last_setup_error = exc
                         if attempt + 1 < self._command_setup_attempts:
+                            delay = 0.25 * (attempt + 1)
                             _LOGGER.warning(
-                                "PAPAGZ GATT setup failed for %s before write; retrying once: %s",
+                                "PAPAGZ GATT setup failed for %s before write "
+                                "(attempt %d/%d); retrying in %.2fs: %s",
                                 self.address,
+                                attempt + 1,
+                                self._command_setup_attempts,
+                                delay,
                                 exc,
                             )
-                            await asyncio.sleep(0.25)
+                            await asyncio.sleep(delay)
                             continue
                         break
                     else:
@@ -600,12 +630,17 @@ class PapagzClient:
                         ) from exc
                     except GattTransportError as exc:
                         if readback_attempt + 1 < self._command_setup_attempts:
+                            delay = 0.25 * (readback_attempt + 1)
                             _LOGGER.warning(
-                                "PAPAGZ 0xB008 readback failed for %s; retrying once: %s",
+                                "PAPAGZ 0xB008 readback failed for %s "
+                                "(attempt %d/%d); retrying in %.2fs: %s",
                                 self.address,
+                                readback_attempt + 1,
+                                self._command_setup_attempts,
+                                delay,
                                 exc,
                             )
-                            await asyncio.sleep(0.25)
+                            await asyncio.sleep(delay)
                             continue
                         raise GattTransportError(str(exc), write_attempted=True) from exc
                 assert snapshot is not None

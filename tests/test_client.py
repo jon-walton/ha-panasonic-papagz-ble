@@ -922,6 +922,54 @@ class PapagzClientTests(unittest.IsolatedAsyncioTestCase):
         await client.async_close()
         self.assertTrue(fresh.disconnected)
 
+    async def test_setup_retries_up_to_configured_attempts_and_annotates_phase(
+        self,
+    ) -> None:
+        class FlakyStartNotifyTransport(FakeGattTransport):
+            async def start_notify(self, _uuid: str, _callback) -> None:
+                raise RuntimeError("[org.bluez.Error.NotConnected] Not Connected")
+
+        good = CommandGattTransport(initial_state=A1, confirmation=A1)
+        attempts = 0
+
+        async def connector(*_args, **_kwargs):
+            nonlocal attempts
+            attempts += 1
+            if attempts < 4:
+                return FlakyStartNotifyTransport(frames=(B1, A1))
+            return good
+
+        client = PapagzClient(
+            address="route-address",
+            ble_device=object(),
+            connector=connector,
+            indication_timeout=0.02,
+            command_setup_attempts=4,
+        )
+
+        state = await client.async_write_command(
+            bytes.fromhex("a0080280000130d0000141"),
+            expected=CommandIntent(power=True),
+        )
+        self.assertTrue(state.power)
+        self.assertEqual(attempts, 4)
+
+        # When exhausted, phase (start_notify) is reported truthfully
+        failing_client = PapagzClient(
+            address="route-address",
+            ble_device=object(),
+            connector=lambda *_args, **_kwargs: _resolved(
+                FlakyStartNotifyTransport(frames=(B1, A1))
+            ),
+            indication_timeout=0.02,
+            command_setup_attempts=1,
+        )
+        with self.assertRaisesRegex(GattTransportError, "start_notify failed"):
+            await failing_client.async_write_command(
+                bytes.fromhex("a0080280000130d0000141"),
+                expected=CommandIntent(power=True),
+            )
+
 
 async def _resolved(value):
     return value

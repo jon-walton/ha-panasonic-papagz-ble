@@ -1131,7 +1131,8 @@ class ConfigFlowTests(unittest.IsolatedAsyncioTestCase):
             await coordinator.initial_refresh_task
 
             self.assertEqual(captured_kwargs["session_linger_seconds"], 3.0)
-            self.assertEqual(captured_kwargs["disconnect_cooldown"], 0.3)
+            self.assertEqual(captured_kwargs["disconnect_cooldown"], 0.5)
+            self.assertEqual(captured_kwargs["command_setup_attempts"], 4)
 
             climate = PAPAGZClimate(coordinator)
             await climate.async_turn_on()
