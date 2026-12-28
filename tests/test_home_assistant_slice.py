@@ -1,0 +1,1255 @@
+import asyncio
+from datetime import timedelta
+import json
+from pathlib import Path
+import sys
+from types import ModuleType, SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+
+class FakeDataUpdateCoordinator:
+    def __class_getitem__(cls, _item):
+        return cls
+
+    def __init__(self, _hass, _logger, **kwargs) -> None:
+        self.data = None
+        self.update_interval = kwargs.get("update_interval")
+
+    async def async_refresh(self) -> None:
+        self.data = await self._async_update_data()
+
+    async def async_config_entry_first_refresh(self) -> None:
+        await self.async_refresh()
+
+    def async_set_updated_data(self, data) -> None:
+        self.data = data
+
+
+class FakeCoordinatorEntity:
+    def __class_getitem__(cls, _item):
+        return cls
+
+    def __init__(self, coordinator) -> None:
+        self.coordinator = coordinator
+
+
+class FakeClimateEntity:
+    _attr_supported_features = 0
+
+    @property
+    def current_temperature(self):
+        return None
+
+
+class HVACMode:
+    OFF = "off"
+    AUTO = "auto"
+    COOL = "cool"
+    HEAT = "heat"
+    DRY = "dry"
+    FAN_ONLY = "fan_only"
+
+
+class ClimateEntityFeature:
+    TARGET_TEMPERATURE = 1
+    TURN_ON = 2
+    TURN_OFF = 4
+
+    def __new__(cls, value):
+        return value
+
+
+class UnitOfTemperature:
+    CELSIUS = "°C"
+
+
+if "homeassistant" not in sys.modules:
+    modules = {
+        "homeassistant": ModuleType("homeassistant"),
+        "homeassistant.config_entries": ModuleType("homeassistant.config_entries"),
+        "homeassistant.core": ModuleType("homeassistant.core"),
+        "homeassistant.exceptions": ModuleType("homeassistant.exceptions"),
+        "homeassistant.helpers": ModuleType("homeassistant.helpers"),
+        "homeassistant.helpers.update_coordinator": ModuleType(
+            "homeassistant.helpers.update_coordinator"
+        ),
+        "homeassistant.components": ModuleType("homeassistant.components"),
+        "homeassistant.components.climate": ModuleType("homeassistant.components.climate"),
+        "homeassistant.components.climate.const": ModuleType(
+            "homeassistant.components.climate.const"
+        ),
+        "homeassistant.const": ModuleType("homeassistant.const"),
+        "voluptuous": ModuleType("voluptuous"),
+    }
+
+    class FakeRequired:
+        def __init__(self, key, *, default=None) -> None:
+            self.key = key
+            self.default = default
+
+        def __hash__(self) -> int:
+            return hash(self.key)
+
+    class FakeSchema:
+        def __init__(self, schema) -> None:
+            self.schema = schema
+
+    modules["voluptuous"].Required = FakeRequired
+    modules["voluptuous"].Schema = FakeSchema
+
+    class FakeAbortFlow(Exception):
+        def __init__(self, result) -> None:
+            self.result = result
+
+    class FakeConfigFlow:
+        configured_entries = []
+
+        def __init_subclass__(cls, **_kwargs) -> None:
+            super().__init_subclass__()
+
+        def __init__(self) -> None:
+            self.hass = None
+            self._unique_id = None
+
+        async def async_set_unique_id(self, unique_id: str) -> None:
+            self._unique_id = unique_id
+
+        def _abort_if_unique_id_configured(self, updates, **_kwargs) -> None:
+            for entry in self.configured_entries:
+                if entry.unique_id == self._unique_id:
+                    entry.data.update(updates)
+                    raise FakeAbortFlow(
+                        {
+                            "type": "abort",
+                            "reason": "already_configured",
+                            "updates": updates,
+                        }
+                    )
+
+        def async_create_entry(self, *, title, data, options=None):
+            return {
+                "type": "create_entry",
+                "title": title,
+                "data": data,
+                "options": options or {},
+            }
+
+        def async_abort(self, *, reason):
+            return {"type": "abort", "reason": reason}
+
+    class FakeOptionsFlow:
+        def __init__(self, config_entry) -> None:
+            self.config_entry = config_entry
+
+        def async_show_form(self, *, step_id, data_schema):
+            return {
+                "type": "form",
+                "step_id": step_id,
+                "data_schema": data_schema,
+            }
+
+        def async_create_entry(self, *, title, data):
+            return {"type": "create_entry", "title": title, "data": data}
+
+    modules["homeassistant.config_entries"].ConfigFlow = FakeConfigFlow
+    modules["homeassistant.config_entries"].OptionsFlow = FakeOptionsFlow
+    modules["homeassistant.config_entries"].ConfigEntry = object
+    modules["homeassistant.core"].HomeAssistant = object
+    modules["homeassistant.exceptions"].ConfigEntryNotReady = RuntimeError
+    modules["homeassistant.exceptions"].HomeAssistantError = type(
+        "HomeAssistantError", (RuntimeError,), {}
+    )
+    modules["homeassistant.exceptions"].ServiceValidationError = type(
+        "ServiceValidationError", (modules["homeassistant.exceptions"].HomeAssistantError,), {}
+    )
+    modules["homeassistant.helpers.update_coordinator"].DataUpdateCoordinator = (
+        FakeDataUpdateCoordinator
+    )
+    modules["homeassistant.helpers.update_coordinator"].CoordinatorEntity = (
+        FakeCoordinatorEntity
+    )
+    modules["homeassistant.helpers.update_coordinator"].UpdateFailed = RuntimeError
+    modules["homeassistant.components.climate"].ClimateEntity = FakeClimateEntity
+    modules["homeassistant.components.climate.const"].ClimateEntityFeature = ClimateEntityFeature
+    modules["homeassistant.components.climate.const"].HVACMode = HVACMode
+    modules["homeassistant.const"].UnitOfTemperature = UnitOfTemperature
+    modules["homeassistant.const"].Platform = SimpleNamespace(CLIMATE="climate")
+    sys.modules.update(modules)
+
+
+from custom_components.panasonic_papagz_ble import (  # noqa: E402
+    async_migrate_entry,
+    async_setup_entry,
+)
+from custom_components.panasonic_papagz_ble.client import PapagzClient  # noqa: E402
+from custom_components.panasonic_papagz_ble.config_flow import (  # noqa: E402
+    PAPAGZConfigFlow,
+    PAPAGZOptionsFlow,
+)
+from custom_components.panasonic_papagz_ble.coordinator import PAPAGZCoordinator  # noqa: E402
+from custom_components.panasonic_papagz_ble.climate import PAPAGZClimate  # noqa: E402
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError  # noqa: E402
+B1 = bytes.fromhex(
+    "b12c017b22446576494422203a20224238313244414641343443435f"
+    "303930305f43532d5931384b5431304e22207d"
+)
+A1 = bytes.fromhex(
+    "a17715"
+    "8000013084000a2a00000b01000000000088000142a0000141b0000143"
+    "b30001130d0101431201030000006b0101006c0101016d0101006e010100"
+    "6f0101007f011443532d3234000053e42e0000000a000000000000c0010100"
+    "c1010100c4010100c80103000168c90103000168f201022000f4010141"
+)
+A1_OFF = A1.replace(bytes.fromhex("80000130"), bytes.fromhex("80000131"))
+
+
+def b1_for(dev_id: str) -> bytes:
+    payload = json.dumps({"DevID": dev_id}, separators=(",", ":")).encode()
+    return bytes((0xB1, len(payload), 1)) + payload
+
+
+class DiscoveryGatt:
+    def __init__(self, frames: tuple[bytes, ...]) -> None:
+        self.frames = frames
+        self.callback = None
+
+    async def start_notify(self, _uuid, callback) -> None:
+        self.callback = callback
+
+    async def read_gatt_char(self, _uuid) -> bytes:
+        for frame in self.frames:
+            self.callback(None, bytearray(frame))
+        return b"0,83,228,46,0,0"
+
+    async def stop_notify(self, _uuid) -> None:
+        pass
+
+    async def disconnect(self) -> None:
+        pass
+
+
+class BlockingPollGatt(DiscoveryGatt):
+    """A GATT poll that remains in progress until the test releases it."""
+
+    def __init__(self, *, initial_state: bytes) -> None:
+        super().__init__((B1, initial_state))
+        self.read_started = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def read_gatt_char(self, uuid: str) -> bytes:
+        self.read_started.set()
+        await self.release.wait()
+        return await super().read_gatt_char(uuid)
+
+
+class ControlGatt:
+    def __init__(
+        self,
+        *,
+        initial_state: bytes,
+        confirmations: tuple[bytes, ...],
+        write_error: Exception | None = None,
+    ) -> None:
+        self.initial_state = initial_state
+        self.confirmations = confirmations
+        self.write_error = write_error
+        self.callback = None
+        self.writes: list[tuple[str, bytes, bool | None]] = []
+
+    async def start_notify(self, _uuid, callback) -> None:
+        self.callback = callback
+
+    async def read_gatt_char(self, _uuid) -> bytes:
+        assert self.callback is not None
+        self.callback(None, bytearray(B1))
+        self.callback(None, bytearray(self.initial_state))
+        return b"0,83,228,46,0,0"
+
+    async def write_gatt_char(self, uuid: str, data: bytes, *, response: bool | None = None) -> None:
+        self.writes.append((uuid, bytes(data), response))
+        if self.write_error is not None:
+            raise self.write_error
+        assert self.callback is not None
+        for frame in self.confirmations:
+            self.callback(None, bytearray(frame))
+
+    async def stop_notify(self, _uuid) -> None:
+        pass
+
+    async def disconnect(self) -> None:
+        pass
+
+
+class ConfigFlowTests(unittest.IsolatedAsyncioTestCase):
+    async def test_discovery_creates_dev_id_entry_after_fake_gatt_read(self) -> None:
+        flow = PAPAGZConfigFlow()
+        flow.hass = SimpleNamespace()
+        transport = DiscoveryGatt((B1, A1))
+
+        def client_factory(**kwargs):
+            return PapagzClient(
+                **kwargs,
+                connector=lambda *_args, **_kwargs: _resolved(transport),
+                indication_timeout=0.01,
+            )
+
+        flow._client_factory = client_factory
+        result = await flow.async_step_bluetooth(
+            SimpleNamespace(
+                address="new-route",
+                name="PAPAGZ-CS-Y18KT10N",
+                device=object(),
+                connectable=True,
+            )
+        )
+
+        self.assertEqual(result["type"], "create_entry")
+        self.assertEqual(flow._unique_id, "B812DAFA44CC_0900_CS-Y18KT10N")
+        self.assertEqual(result["data"]["dev_id"], "B812DAFA44CC_0900_CS-Y18KT10N")
+        self.assertEqual(result["data"]["address"], "new-route")
+        self.assertEqual(result["data"]["mac"], "B8:12:DA:FA:44:CC")
+        self.assertEqual(result["data"]["category"], "0900")
+        self.assertEqual(result["data"]["model"], "CS-Y18KT10N")
+        self.assertEqual(result["title"], "Panasonic CS-Y18KT10N (44CC)")
+        self.assertEqual(result["options"], {"beep_on_command": True})
+
+    async def test_fractional_temperature_capability_is_not_exposed_by_discovery(self) -> None:
+        class FractionalCapabilityGatt(DiscoveryGatt):
+            async def read_gatt_char(self, _uuid) -> bytes:
+                for frame in self.frames:
+                    self.callback(None, bytearray(frame))
+                return b"4,83,228,46,0,0"
+
+        flow = PAPAGZConfigFlow()
+        flow.hass = SimpleNamespace()
+        transport = FractionalCapabilityGatt((B1, A1))
+        flow._client_factory = lambda **kwargs: PapagzClient(
+            **kwargs,
+            connector=lambda *_args, **_kwargs: _resolved(transport),
+            indication_timeout=0.01,
+        )
+
+        result = await flow.async_step_bluetooth(
+            SimpleNamespace(
+                address="route",
+                name="PAPAGZ-CS-FRACTIONAL",
+                device=object(),
+                connectable=True,
+            )
+        )
+
+        self.assertEqual(
+            result, {"type": "abort", "reason": "unsupported_temperature_step"}
+        )
+        self.assertIsNone(flow._unique_id)
+
+    async def test_discovery_without_b1_aborts_without_address_unique_id(self) -> None:
+        flow = PAPAGZConfigFlow()
+        flow.hass = SimpleNamespace()
+        transport = DiscoveryGatt((A1,))
+        flow._client_factory = lambda **kwargs: PapagzClient(
+            **kwargs,
+            connector=lambda *_args, **_kwargs: _resolved(transport),
+            indication_timeout=0.01,
+        )
+
+        result = await flow.async_step_bluetooth(
+            SimpleNamespace(
+                address="unstable-route",
+                name="PAPAGZ#",
+                device=object(),
+                connectable=True,
+            )
+        )
+
+        self.assertEqual(result, {"type": "abort", "reason": "missing_identity"})
+        self.assertIsNone(flow._unique_id)
+
+    async def test_rediscovery_updates_address_for_existing_dev_id(self) -> None:
+        FakeConfigFlow.configured_entries.clear()
+        entry = SimpleNamespace(
+            unique_id="B812DAFA44CC_0900_CS-Y18KT10N",
+            data={"address": "old-route"},
+        )
+        FakeConfigFlow.configured_entries.append(entry)
+        flow = PAPAGZConfigFlow()
+        flow.hass = SimpleNamespace()
+        transport = DiscoveryGatt((B1, A1))
+        flow._client_factory = lambda **kwargs: PapagzClient(
+            **kwargs,
+            connector=lambda *_args, **_kwargs: _resolved(transport),
+            indication_timeout=0.01,
+        )
+
+        with self.assertRaises(FakeAbortFlow) as raised:
+            await flow.async_step_bluetooth(
+                SimpleNamespace(
+                    address="new-route",
+                    name="PAPAGZ#",
+                    device=object(),
+                    connectable=True,
+                )
+            )
+
+        self.assertEqual(raised.exception.result["reason"], "already_configured")
+        self.assertEqual(entry.data["address"], "new-route")
+
+    async def test_migration_stores_default_beep_for_existing_entries(self) -> None:
+        class FakeConfigEntries:
+            def __init__(self) -> None:
+                self.updated = []
+
+            def async_update_entry(self, entry, **kwargs) -> None:
+                self.updated.append((entry, kwargs))
+                entry.options = kwargs["options"]
+                entry.version = kwargs["version"]
+
+        config_entries = FakeConfigEntries()
+        entry = SimpleNamespace(version=1, options={})
+
+        migrated = await async_migrate_entry(
+            SimpleNamespace(config_entries=config_entries), entry
+        )
+
+        self.assertTrue(migrated)
+        self.assertEqual(entry.options, {"beep_on_command": True})
+        self.assertEqual(entry.version, 2)
+        self.assertEqual(len(config_entries.updated), 1)
+
+    async def test_options_flow_starts_on_and_saves_edits_without_gatt(self) -> None:
+        entry = SimpleNamespace(options={"beep_on_command": True})
+        flow = PAPAGZConfigFlow.async_get_options_flow(entry)
+
+        form = await flow.async_step_init()
+
+        marker, value = next(iter(form["data_schema"].schema.items()))
+        self.assertEqual(marker.key, "beep_on_command")
+        self.assertTrue(marker.default)
+        self.assertIs(value, bool)
+
+        result = await flow.async_step_init({"beep_on_command": False})
+
+        self.assertEqual(
+            result,
+            {
+                "type": "create_entry",
+                "title": "",
+                "data": {"beep_on_command": False},
+            },
+        )
+
+    async def test_nonconnectable_discovery_is_rejected_before_gatt(self) -> None:
+        flow = PAPAGZConfigFlow()
+        flow._client_factory = lambda **_kwargs: self.fail("GATT should not be opened")
+
+        result = await flow.async_step_bluetooth(
+            SimpleNamespace(
+                address="route",
+                name="PAPAGZ-CZ",
+                device=object(),
+                connectable=False,
+            )
+        )
+
+        self.assertEqual(result, {"type": "abort", "reason": "not_connectable"})
+
+
+async def _resolved(value):
+    return value
+
+
+class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
+    async def test_power_on_writes_beep_enabled_frame_and_commits_matching_confirmation(self) -> None:
+        transport = ControlGatt(initial_state=A1_OFF, confirmations=(A1,))
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(transport),
+                indication_timeout=0.01,
+            ),
+        )
+        await coordinator.async_refresh()
+        entity = PAPAGZClimate(coordinator)
+
+        await entity.async_turn_on()
+
+        self.assertEqual(
+            transport.writes,
+            [("0000b006-0000-1000-8000-00805f9b34fb", bytes.fromhex("a0080280000130d0000141"), True)],
+        )
+        self.assertEqual(entity.hvac_mode, HVACMode.HEAT)
+
+    async def test_combined_mode_and_temperature_is_one_beep_enabled_compound_write(self) -> None:
+        confirmation = A1.replace(bytes.fromhex("b0000143"), bytes.fromhex("b0000142")).replace(
+            bytes.fromhex("b3000113"), bytes.fromhex("b3000115")
+        )
+        transport = ControlGatt(initial_state=A1_OFF, confirmations=(confirmation,))
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(transport),
+                indication_timeout=0.01,
+            ),
+        )
+        await coordinator.async_refresh()
+        entity = PAPAGZClimate(coordinator)
+
+        await entity.async_set_temperature(temperature=21, hvac_mode=HVACMode.COOL)
+
+        self.assertEqual(
+            transport.writes,
+            [(
+                "0000b006-0000-1000-8000-00805f9b34fb",
+                bytes.fromhex("a01405b300011580000130b0000142c4010100d0000141"),
+                True,
+            )],
+        )
+        self.assertEqual(entity.hvac_mode, HVACMode.COOL)
+        self.assertEqual(entity.target_temperature, 21.0)
+
+    async def test_entries_apply_independent_live_options_without_connecting_on_edit(self) -> None:
+        first_initial = DiscoveryGatt((b1_for("AAAAAAAAAAAA_0900_CS-Y18KT10N"), A1_OFF))
+        first_beep = ControlGatt(initial_state=A1_OFF, confirmations=(A1,))
+        first_silent = ControlGatt(initial_state=A1, confirmations=(A1_OFF,))
+        second_initial = DiscoveryGatt((b1_for("BBBBBBBBBBBB_0900_CS-Y18KT10N"), A1_OFF))
+        second_silent = ControlGatt(initial_state=A1_OFF, confirmations=(A1,))
+        first_transports = iter((first_initial, first_beep, first_silent))
+        second_transports = iter((second_initial, second_silent))
+        connector_calls = 0
+
+        def client_factory(*, address, **kwargs):
+            nonlocal connector_calls
+
+            async def connector(*_args, **_kwargs):
+                nonlocal connector_calls
+                connector_calls += 1
+                transports = first_transports if address == "address-one" else second_transports
+                return next(transports)
+
+            return PapagzClient(
+                address=address,
+                ble_device=object(),
+                connector=connector,
+                indication_timeout=0.01,
+                **kwargs,
+            )
+
+        class FakeConfigEntries:
+            async def async_forward_entry_setups(self, _entry, _platforms) -> None:
+                pass
+
+        first_entry = SimpleNamespace(
+            entry_id="entry-one",
+            unique_id="AAAAAAAAAAAA_0900_CS-Y18KT10N",
+            data={"address": "address-one"},
+            options={"beep_on_command": True},
+        )
+        second_entry = SimpleNamespace(
+            entry_id="entry-two",
+            unique_id="BBBBBBBBBBBB_0900_CS-Y18KT10N",
+            data={"address": "address-two"},
+            options={"beep_on_command": False},
+        )
+        hass = SimpleNamespace(data={}, config_entries=FakeConfigEntries())
+
+        with patch(
+            "custom_components.panasonic_papagz_ble.coordinator.PapagzClient",
+            side_effect=client_factory,
+        ):
+            await async_setup_entry(hass, first_entry)
+            await async_setup_entry(hass, second_entry)
+
+            first = PAPAGZClimate(hass.data["panasonic_papagz_ble"]["entry-one"])
+            second = PAPAGZClimate(hass.data["panasonic_papagz_ble"]["entry-two"])
+            await first.async_turn_on()
+            await second.async_turn_on()
+
+            self.assertEqual(
+                first_beep.writes[0][1],
+                bytes.fromhex("a0080280000130d0000141"),
+            )
+            self.assertEqual(
+                second_silent.writes[0][1],
+                bytes.fromhex("a0040180000130"),
+            )
+
+            calls_before_edit = connector_calls
+            options_flow = PAPAGZConfigFlow.async_get_options_flow(first_entry)
+            options_result = await options_flow.async_step_init(
+                {"beep_on_command": False}
+            )
+            first_entry.options = options_result["data"]
+
+            self.assertEqual(connector_calls, calls_before_edit)
+            self.assertEqual(len(first_silent.writes), 0)
+
+            await first.async_turn_off()
+
+        self.assertEqual(calls_before_edit, 4)
+        self.assertEqual(connector_calls, 5)
+        self.assertEqual(
+            first_silent.writes[0][1],
+            bytes.fromhex("a0040180000131"),
+        )
+
+    async def test_beep_disabled_writes_complete_silent_compound_frame(self) -> None:
+        confirmation = A1.replace(bytes.fromhex("b3000113"), bytes.fromhex("b3000115"))
+        confirmation = confirmation.replace(
+            bytes.fromhex("b0000143"), bytes.fromhex("b0000142")
+        )
+        transport = ControlGatt(initial_state=A1_OFF, confirmations=(confirmation,))
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(transport),
+                indication_timeout=0.01,
+            ),
+            beep_on_command=False,
+        )
+        await coordinator.async_refresh()
+
+        await PAPAGZClimate(coordinator).async_set_temperature(
+            temperature=21, hvac_mode=HVACMode.COOL
+        )
+
+        self.assertEqual(
+            transport.writes,
+            [(
+                "0000b006-0000-1000-8000-00805f9b34fb",
+                bytes.fromhex("a01004b300011580000130b0000142c4010100"),
+                True,
+            )],
+        )
+
+    async def test_temperature_only_turns_off_unit_on_with_one_beep_enabled_frame(self) -> None:
+        confirmation = A1.replace(bytes.fromhex("b3000113"), bytes.fromhex("b3000117"))
+        transport = ControlGatt(initial_state=A1_OFF, confirmations=(confirmation,))
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(transport),
+                indication_timeout=0.01,
+            ),
+        )
+        await coordinator.async_refresh()
+        entity = PAPAGZClimate(coordinator)
+
+        await entity.async_set_temperature(temperature=23)
+
+        self.assertEqual(
+            transport.writes,
+            [(
+                "0000b006-0000-1000-8000-00805f9b34fb",
+                bytes.fromhex("a00c03b300011780000130d0000141"),
+                True,
+            )],
+        )
+        self.assertTrue(coordinator.data.state.power)
+        self.assertEqual(entity.target_temperature, 23.0)
+
+    async def test_fan_only_rejects_temperature_without_writing(self) -> None:
+        fan_only = A1.replace(bytes.fromhex("b0000143"), bytes.fromhex("b0000145"))
+        transport = ControlGatt(initial_state=fan_only, confirmations=())
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(transport),
+                indication_timeout=0.01,
+            ),
+        )
+        await coordinator.async_refresh()
+        entity = PAPAGZClimate(coordinator)
+
+        with self.assertRaisesRegex(ServiceValidationError, "fan-only"):
+            await entity.async_set_temperature(temperature=21)
+        with self.assertRaisesRegex(ServiceValidationError, "fan-only"):
+            await entity.async_set_temperature(
+                temperature=21, hvac_mode=HVACMode.FAN_ONLY
+            )
+
+        self.assertEqual(transport.writes, [])
+
+    async def test_invalid_temperatures_are_service_errors_before_any_write(self) -> None:
+        transport = ControlGatt(initial_state=A1, confirmations=())
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(transport),
+                indication_timeout=0.01,
+            ),
+        )
+        await coordinator.async_refresh()
+        entity = PAPAGZClimate(coordinator)
+
+        for target, message in ((20.5, "whole degree"), (15, "16..30"), (31, "16..30")):
+            with self.subTest(target=target):
+                with self.assertRaisesRegex(ServiceValidationError, message):
+                    await entity.async_set_temperature(temperature=target)
+
+        self.assertEqual(transport.writes, [])
+
+    async def test_service_waits_through_mismatched_a1_until_matching_confirmation(self) -> None:
+        transport = ControlGatt(initial_state=A1_OFF, confirmations=(A1_OFF, A1))
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(transport),
+                indication_timeout=0.01,
+            ),
+        )
+        await coordinator.async_refresh()
+        entity = PAPAGZClimate(coordinator)
+
+        await entity.async_turn_on()
+
+        self.assertTrue(coordinator.data.state.power)
+        self.assertEqual(len(transport.writes), 1)
+
+    async def test_closely_sequential_intents_coalesce_to_one_final_patch(self) -> None:
+        confirmation = A1.replace(bytes.fromhex("b0000143"), bytes.fromhex("b0000142")).replace(
+            bytes.fromhex("b3000113"), bytes.fromhex("b3000115")
+        )
+        transport = ControlGatt(initial_state=A1, confirmations=(confirmation,))
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(transport),
+                indication_timeout=0.01,
+            ),
+        )
+        await coordinator.async_refresh()
+        entity = PAPAGZClimate(coordinator)
+
+        await asyncio.gather(
+            entity.async_set_hvac_mode(HVACMode.COOL),
+            entity.async_set_temperature(temperature=21),
+        )
+
+        self.assertEqual(len(transport.writes), 1)
+        self.assertEqual(
+            transport.writes[0][1],
+            bytes.fromhex("a01405b300011580000130b0000142c4010100d0000141"),
+        )
+        self.assertEqual(entity.hvac_mode, HVACMode.COOL)
+        self.assertEqual(entity.target_temperature, 21.0)
+
+    async def test_cool_then_temperature_coalesces_from_confirmed_fan_only(self) -> None:
+        fan_only = A1.replace(bytes.fromhex("b0000143"), bytes.fromhex("b0000145"))
+        confirmation = A1.replace(bytes.fromhex("b0000143"), bytes.fromhex("b0000142")).replace(
+            bytes.fromhex("b3000113"), bytes.fromhex("b3000115")
+        )
+        transport = ControlGatt(initial_state=fan_only, confirmations=(confirmation,))
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(transport),
+                indication_timeout=0.01,
+            ),
+            command_coalesce_delay=0.02,
+        )
+        await coordinator.async_refresh()
+        entity = PAPAGZClimate(coordinator)
+
+        mode_call = asyncio.create_task(entity.async_set_hvac_mode(HVACMode.COOL))
+        await asyncio.sleep(0)
+        temperature_call = asyncio.create_task(entity.async_set_temperature(temperature=21))
+        await asyncio.gather(mode_call, temperature_call)
+
+        self.assertEqual(len(transport.writes), 1)
+        self.assertEqual(entity.hvac_mode, HVACMode.COOL)
+        self.assertEqual(entity.target_temperature, 21.0)
+
+    async def test_queued_command_is_encoded_from_the_poll_fresh_state(self) -> None:
+        fan_only = A1.replace(bytes.fromhex("b0000143"), bytes.fromhex("b0000145"))
+        transports = iter((
+            DiscoveryGatt((B1, A1)),
+            BlockingPollGatt(initial_state=fan_only),
+            ControlGatt(initial_state=fan_only, confirmations=(fan_only,)),
+        ))
+        blocking_poll = None
+
+        async def connector(*_args, **_kwargs):
+            nonlocal blocking_poll
+            transport = next(transports)
+            if isinstance(transport, BlockingPollGatt):
+                blocking_poll = transport
+            return transport
+
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=connector,
+                indication_timeout=0.01,
+            ),
+            command_coalesce_delay=0.01,
+        )
+        await coordinator.async_refresh()
+        entity = PAPAGZClimate(coordinator)
+        poll = asyncio.create_task(coordinator.async_refresh())
+        await asyncio.sleep(0)
+        assert blocking_poll is not None
+        await blocking_poll.read_started.wait()
+        command = asyncio.create_task(entity.async_set_temperature(temperature=21))
+        await asyncio.sleep(0.02)
+        blocking_poll.release.set()
+        await poll
+
+        with self.assertRaisesRegex(ServiceValidationError, "fan-only"):
+            await command
+
+    async def test_active_poll_precedes_queued_command_while_other_unit_remains_independent(self) -> None:
+        first_initial = DiscoveryGatt((B1, A1_OFF))
+        blocking_poll = BlockingPollGatt(initial_state=A1_OFF)
+        first_command = ControlGatt(initial_state=A1_OFF, confirmations=(A1,))
+        first_transports = iter((first_initial, blocking_poll, first_command))
+
+        second_initial = DiscoveryGatt((B1, A1_OFF))
+        second_command = ControlGatt(initial_state=A1_OFF, confirmations=(A1,))
+        second_transports = iter((second_initial, second_command))
+
+        async def first_connector(*_args, **_kwargs):
+            return next(first_transports)
+
+        async def second_connector(*_args, **_kwargs):
+            return next(second_transports)
+
+        first = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=first_connector,
+                indication_timeout=0.01,
+            ),
+            command_coalesce_delay=0.01,
+        )
+        second = PAPAGZCoordinator(
+            None,
+            "address-two",
+            client=PapagzClient(
+                address="address-two",
+                ble_device=object(),
+                connector=second_connector,
+                indication_timeout=0.01,
+            ),
+            command_coalesce_delay=0.01,
+        )
+        await first.async_refresh()
+        await second.async_refresh()
+
+        poll = asyncio.create_task(first.async_refresh())
+        await blocking_poll.read_started.wait()
+        first_write = asyncio.create_task(PAPAGZClimate(first).async_turn_on())
+        await asyncio.sleep(0.03)
+        self.assertEqual(first_command.writes, [])
+
+        await PAPAGZClimate(second).async_turn_on()
+        self.assertEqual(len(second_command.writes), 1)
+        self.assertTrue(second.data.state.power)
+
+        blocking_poll.release.set()
+        await poll
+        await first_write
+        self.assertEqual(len(first_command.writes), 1)
+        self.assertTrue(first.data.state.power)
+
+    async def test_poll_failures_retain_state_then_unavailable_after_three_and_recover(self) -> None:
+        transports = iter((
+            DiscoveryGatt((B1, A1)),
+            OSError("first radio outage"),
+            OSError("second radio outage"),
+            OSError("third radio outage"),
+            DiscoveryGatt((B1, A1)),
+        ))
+
+        async def connector(*_args, **_kwargs):
+            outcome = next(transports)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=connector,
+                indication_timeout=0.01,
+            ),
+        )
+        await coordinator.async_refresh()
+        entity = PAPAGZClimate(coordinator)
+        original_state = coordinator.data.state
+
+        for failure_number in range(1, 4):
+            with self.subTest(failure_number=failure_number):
+                with self.assertRaises(RuntimeError):
+                    await coordinator.async_refresh()
+                self.assertIs(coordinator.data.state, original_state)
+                self.assertEqual(entity.available, failure_number < 3)
+
+        with self.assertLogs(
+            "custom_components.panasonic_papagz_ble.coordinator", level="INFO"
+        ) as logs:
+            await coordinator.async_refresh()
+
+        self.assertTrue(entity.available)
+        self.assertTrue(any("successful recovery" in message for message in logs.output))
+
+    async def test_poll_schedule_follows_confirmed_power_and_command_readback_resets_it(self) -> None:
+        initial = DiscoveryGatt((B1, A1))
+        confirmation = ControlGatt(initial_state=A1, confirmations=(A1_OFF,))
+        connector_calls = 0
+
+        async def connector(*_args, **_kwargs):
+            nonlocal connector_calls
+            connector_calls += 1
+            return initial if connector_calls == 1 else confirmation
+
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=connector,
+                indication_timeout=0.01,
+            ),
+        )
+        await coordinator.async_refresh()
+        self.assertEqual(coordinator.update_interval, timedelta(seconds=60))
+
+        await PAPAGZClimate(coordinator).async_turn_off()
+
+        self.assertEqual(coordinator.update_interval, timedelta(seconds=300))
+
+    async def test_later_matching_poll_reconciles_an_unconfirmed_write_without_replay(self) -> None:
+        initial = DiscoveryGatt((B1, A1_OFF))
+        unconfirmed = ControlGatt(initial_state=A1_OFF, confirmations=(A1_OFF,))
+        reconciled = DiscoveryGatt((B1, A1))
+        transports = iter((initial, unconfirmed, reconciled))
+
+        async def connector(*_args, **_kwargs):
+            return next(transports)
+
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=connector,
+                indication_timeout=0.01,
+            ),
+        )
+        await coordinator.async_refresh()
+        entity = PAPAGZClimate(coordinator)
+
+        with self.assertRaises(HomeAssistantError):
+            await entity.async_turn_on()
+        self.assertFalse(coordinator.data.state.power)
+        self.assertEqual(len(unconfirmed.writes), 1)
+
+        with self.assertLogs(
+            "custom_components.panasonic_papagz_ble.coordinator", level="INFO"
+        ) as logs:
+            await coordinator.async_refresh()
+
+        self.assertTrue(coordinator.data.state.power)
+        self.assertEqual(len(unconfirmed.writes), 1)
+        self.assertTrue(any("reconciled" in message for message in logs.output))
+
+    async def test_unconfirmed_write_keeps_old_state_logs_and_is_not_replayed(self) -> None:
+        transport = ControlGatt(initial_state=A1_OFF, confirmations=(A1_OFF,))
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(transport),
+                indication_timeout=0.01,
+            ),
+        )
+        await coordinator.async_refresh()
+        entity = PAPAGZClimate(coordinator)
+
+        with self.assertLogs("custom_components.panasonic_papagz_ble.client", level="WARNING") as logs:
+            with self.assertRaisesRegex(HomeAssistantError, "without a matching A1"):
+                await entity.async_turn_on()
+
+        self.assertFalse(coordinator.data.state.power)
+        self.assertEqual(len(transport.writes), 1)
+        self.assertTrue(any("unconfirmed" in message for message in logs.output))
+
+    async def test_connection_and_write_failures_are_immediate_service_errors(self) -> None:
+        transport = ControlGatt(initial_state=A1_OFF, confirmations=(A1,))
+        connector_calls = 0
+
+        async def connector(*_args, **_kwargs):
+            nonlocal connector_calls
+            connector_calls += 1
+            if connector_calls == 1:
+                return transport
+            raise OSError("radio unavailable")
+
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=connector,
+                indication_timeout=0.01,
+            ),
+        )
+        await coordinator.async_refresh()
+
+        with self.assertRaisesRegex(HomeAssistantError, "radio unavailable"):
+            await PAPAGZClimate(coordinator).async_turn_on()
+        self.assertFalse(coordinator.data.state.power)
+        self.assertEqual(transport.writes, [])
+
+        write_transport = ControlGatt(
+            initial_state=A1_OFF,
+            confirmations=(),
+            write_error=OSError("GATT write failed"),
+        )
+        write_coordinator = PAPAGZCoordinator(
+            None,
+            "address-two",
+            client=PapagzClient(
+                address="address-two",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(write_transport),
+                indication_timeout=0.01,
+            ),
+        )
+        await write_coordinator.async_refresh()
+
+        with self.assertRaisesRegex(HomeAssistantError, "GATT write failed"):
+            await PAPAGZClimate(write_coordinator).async_turn_on()
+        self.assertFalse(write_coordinator.data.state.power)
+        self.assertEqual(len(write_transport.writes), 1)
+
+    async def test_every_hvac_mode_and_off_has_a_complete_golden_write(self) -> None:
+        cases = (
+            (HVACMode.AUTO, 0x41, "a01405b300011380000130b0000141c4010100d0000141"),
+            (HVACMode.COOL, 0x42, "a01405b300011380000130b0000142c4010100d0000141"),
+            (HVACMode.HEAT, 0x43, "a01405b300011380000130b0000143c4010100d0000141"),
+            (HVACMode.DRY, 0x44, "a01405b300011380000130b0000144c4010100d0000141"),
+            (HVACMode.FAN_ONLY, 0x45, "a0100480000130b0000145c4010100d0000141"),
+            (HVACMode.OFF, None, "a0080280000131d0000141"),
+        )
+        for requested, mode_raw, expected in cases:
+            with self.subTest(requested=requested):
+                if mode_raw is None:
+                    confirmation = A1_OFF
+                else:
+                    confirmation = A1.replace(
+                        bytes.fromhex("b0000143"), bytes((0xB0, 0, 1, mode_raw))
+                    )
+                transport = ControlGatt(initial_state=A1, confirmations=(confirmation,))
+                coordinator = PAPAGZCoordinator(
+                    None,
+                    "address-one",
+                    client=PapagzClient(
+                        address="address-one",
+                        ble_device=object(),
+                        connector=lambda *_args, **_kwargs: _resolved(transport),
+                        indication_timeout=0.01,
+                    ),
+                )
+                await coordinator.async_refresh()
+
+                await PAPAGZClimate(coordinator).async_set_hvac_mode(requested)
+
+                self.assertEqual(
+                    transport.writes[0][1],
+                    bytes.fromhex(expected),
+                )
+
+    async def test_mode_only_writes_power_on_and_selected_mode(self) -> None:
+        confirmation = A1.replace(bytes.fromhex("b0000143"), bytes.fromhex("b0000144"))
+        transport = ControlGatt(initial_state=A1_OFF, confirmations=(confirmation,))
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(transport),
+                indication_timeout=0.01,
+            ),
+        )
+        await coordinator.async_refresh()
+        entity = PAPAGZClimate(coordinator)
+
+        await entity.async_set_hvac_mode(HVACMode.DRY)
+
+        self.assertEqual(
+            transport.writes,
+            [(
+                "0000b006-0000-1000-8000-00805f9b34fb",
+                bytes.fromhex("a01405b300011380000130b0000144c4010100d0000141"),
+                True,
+            )],
+        )
+        self.assertEqual(entity.hvac_mode, HVACMode.DRY)
+
+    async def test_entries_have_independent_coordinator_state(self) -> None:
+        first_transport = DiscoveryGatt((b1_for("AAAAAAAAAAAA_0900_CS-Y18KT10N"), A1))
+        second_transport = DiscoveryGatt((b1_for("BBBBBBBBBBBB_0900_CS-Y18KT10N"), A1_OFF))
+        first_coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(first_transport),
+                indication_timeout=0.01,
+            ),
+        )
+        second_coordinator = PAPAGZCoordinator(
+            None,
+            "address-two",
+            client=PapagzClient(
+                address="address-two",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(second_transport),
+                indication_timeout=0.01,
+            ),
+        )
+
+        await first_coordinator.async_refresh()
+        await second_coordinator.async_refresh()
+
+        self.assertEqual(first_coordinator.data.identity.dev_id, "AAAAAAAAAAAA_0900_CS-Y18KT10N")
+        self.assertEqual(second_coordinator.data.identity.dev_id, "BBBBBBBBBBBB_0900_CS-Y18KT10N")
+        self.assertTrue(first_coordinator.data.state.power)
+        self.assertFalse(second_coordinator.data.state.power)
+        self.assertIsNot(first_coordinator, second_coordinator)
+        self.assertIsNot(first_coordinator.client, second_coordinator.client)
+
+    async def test_climate_maps_confirmed_power_and_mode_values(self) -> None:
+        cases = (
+            (bytes.fromhex("80000131"), bytes.fromhex("b0000143"), HVACMode.OFF),
+            (bytes.fromhex("80000130"), bytes.fromhex("b0000141"), HVACMode.AUTO),
+            (bytes.fromhex("80000130"), bytes.fromhex("b0000142"), HVACMode.COOL),
+            (bytes.fromhex("80000130"), bytes.fromhex("b0000143"), HVACMode.HEAT),
+            (bytes.fromhex("80000130"), bytes.fromhex("b0000144"), HVACMode.DRY),
+            (bytes.fromhex("80000130"), bytes.fromhex("b0000145"), HVACMode.FAN_ONLY),
+        )
+        for power, mode, expected in cases:
+            with self.subTest(expected=expected):
+                frame = A1.replace(bytes.fromhex("80000130"), power).replace(
+                    bytes.fromhex("b0000143"), mode
+                )
+                transport = DiscoveryGatt((b1_for("AAAAAAAAAAAA_0900_CS-Y18KT10N"), frame))
+                coordinator = PAPAGZCoordinator(
+                    None,
+                    "address-one",
+                    client=PapagzClient(
+                        address="address-one",
+                        ble_device=object(),
+                        connector=lambda *_args, **_kwargs: _resolved(transport),
+                        indication_timeout=0.01,
+                    ),
+                )
+                await coordinator.async_refresh()
+
+                self.assertEqual(PAPAGZClimate(coordinator).hvac_mode, expected)
+
+    async def test_climate_exposes_confirmed_state_and_control_metadata(self) -> None:
+        transport = DiscoveryGatt((b1_for("AAAAAAAAAAAA_0900_CS-Y18KT10N"), A1))
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(transport),
+                indication_timeout=0.01,
+            ),
+        )
+        await coordinator.async_refresh()
+        entity = PAPAGZClimate(coordinator)
+
+        self.assertEqual(entity.unique_id, "AAAAAAAAAAAA_0900_CS-Y18KT10N")
+        self.assertEqual(
+            entity._attr_device_info["name"], "Panasonic CS-Y18KT10N (AAAA)"
+        )
+        self.assertEqual(entity.hvac_mode, HVACMode.HEAT)
+        self.assertEqual(
+            entity.hvac_modes,
+            [HVACMode.OFF, HVACMode.AUTO, HVACMode.COOL, HVACMode.HEAT, HVACMode.DRY, HVACMode.FAN_ONLY],
+        )
+        self.assertEqual(entity.target_temperature, 19.0)
+        self.assertEqual(entity.min_temp, 16.0)
+        self.assertEqual(entity.max_temp, 30.0)
+        self.assertEqual(entity.target_temperature_step, 1.0)
+        self.assertIsNone(entity.current_temperature)
+        self.assertTrue(entity.supported_features & ClimateEntityFeature.TARGET_TEMPERATURE)
+        self.assertTrue(entity.supported_features & ClimateEntityFeature.TURN_ON)
+        self.assertTrue(entity.supported_features & ClimateEntityFeature.TURN_OFF)
+
+    def test_manifest_has_connectable_bluetooth_variants_and_hacs_metadata(self) -> None:
+        root = Path(__file__).parents[1]
+        manifest = json.loads((root / "custom_components/panasonic_papagz_ble/manifest.json").read_text())
+
+        self.assertEqual(manifest["domain"], "panasonic_papagz_ble")
+        self.assertEqual(manifest["name"], "Panasonic PAPAGZ BLE")
+        self.assertEqual(manifest["integration_type"], "device")
+        self.assertTrue(manifest["config_flow"])
+        self.assertEqual(manifest["dependencies"], ["bluetooth_adapters"])
+        self.assertEqual(manifest["requirements"], ["bleak-retry-connector>=3.5.0"])
+        self.assertEqual(manifest["codeowners"], ["@jon-walton"])
+        self.assertIn("/issues", manifest["issue_tracker"])
+        self.assertTrue({rule["local_name"] for rule in manifest["bluetooth"]} >= {
+            "PAPAGZ-CS*",
+            "PAPAGZ-CZ*",
+            "PAPAGZ#*",
+        })
+        self.assertTrue(all(rule["connectable"] for rule in manifest["bluetooth"]))
+        hacs = json.loads((root / "hacs.json").read_text())
+        self.assertFalse(hacs["content_in_root"])
+        self.assertTrue(hacs["render_readme"])
+        self.assertTrue((root / "custom_components/panasonic_papagz_ble/manifest.json").is_file())
+        self.assertTrue((root / "custom_components/panasonic_papagz_ble/strings.json").is_file())
+
+
+if __name__ == "__main__":
+    unittest.main()

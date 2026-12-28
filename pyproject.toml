@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ha-panasonic-papagz-ble"
+version = "0.1.0"
+description = "Home Assistant integration and tooling for Panasonic PAPAGZ BLE air conditioners"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+probe = ["bleak>=0.22"]
+
+[project.scripts]
+papagz-probe = "custom_components.panasonic_papagz_ble.probe:main"
+
+[tool.setuptools]
+packages = ["custom_components", "custom_components.panasonic_papagz_ble"]

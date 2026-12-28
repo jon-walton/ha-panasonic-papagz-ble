@@ -1,13 +1,79 @@
 # Panasonic PAPAGZ BLE for Home Assistant
 
-Local Bluetooth Low Energy control of supported mainland-China Panasonic air conditioners exposed by the `松下空调智控` PAPAGZ protocol.
+Local Bluetooth Low Energy control for supported mainland-China Panasonic air conditioners using the PAPAGZ protocol. The initially hardware-verified model is `CS-Y18KT10N`.
 
-This repository is for a HACS-compatible Home Assistant custom integration, with the `CS-Y18KT10N` as the initially verified target.
+This repository is a HACS-compatible custom integration. The installable code is exclusively in `custom_components/panasonic_papagz_ble/`; development files, tests, and deployment tooling are not copied into Home Assistant.
 
-## Status
+## Status and safety
 
-Design and hardware validation are in progress. The protocol and planning baseline are documented in the external source notes and will be folded into build tickets after the design is settled.
+The integration discovers connectable advertisements named `PAPAGZ-CS*`, `PAPAGZ-CZ*`, or `PAPAGZ#*`, obtains the stable DevID over GATT, and exposes confirmed power, mode, and whole-degree target temperature. Identical models are shown with the final DevID identifier characters so users can select the intended unit. The initial release deliberately refuses capability sets with fractional temperature steps rather than scaling unverified writes or exposing misleading climate metadata. It does not expose a synthetic room temperature. Commands are confirmed by a matching `0xA1` indication and are never replayed automatically after a write attempt.
 
-## Development
+Automated tests use a fake GATT boundary and never access Bluetooth or a physical air conditioner. The standalone probe is read-only by default. A live write is a separate, explicitly guarded human workflow; no test, deployment command, or routine smoke test can invoke it implicitly.
 
-The integration will live under `custom_components/panasonic_papagz_ble` so it can be installed into Home Assistant's `config/custom_components` directory without GitHub CI or a release process.
+No CI or automated release workflow is provided or required. Installation and development can remain private and direct from a checkout.
+
+## Installation
+
+### HACS custom repository
+
+1. In HACS, add `https://github.com/jon-walton/ha-panasonic-papagz-ble` as a custom **Integration** repository.
+2. Install **Panasonic PAPAGZ BLE**.
+3. Restart Home Assistant, then add **Panasonic PAPAGZ BLE** from **Settings → Devices & services** when its advertisement is visible.
+
+Home Assistant installs custom integrations from the repository's `custom_components/` directory. HACS installation is HACS-managed; do not also sync the same integration with the checkout deployment script.
+
+### Direct deployment from a source checkout
+
+For private local iteration, clone the repository on the development Mac and configure only its gitignored local connection file:
+
+```bash
+cp .env.example .env
+# Set every value in .env; keep passwords/tokens out of the file.
+```
+
+Verify that the selected `HA_HOST` and `HA_USER` already work with the Mac's SSH key or SSH config, without an interactive password prompt. Then deploy:
+
+```bash
+./scripts/deploy-to-home-assistant.sh
+```
+
+The script fails before SSH or rsync if `.env` is missing, a value is empty or unsafe, `ssh`/`rsync` is unavailable, or inherited environment variables might supply a fallback host. It uses noninteractive existing SSH authentication and synchronizes only `custom_components/panasonic_papagz_ble/` to the configured `custom_components` directory. `--delete` applies only inside that one integration destination.
+
+See [Local development and deployment](docs/local-development.md) for the nearby-Mac/remote-Mac workflows, reload and restart rules, and the guarded live-probe workflow.
+
+## Upgrades
+
+- **Source checkout:** update or switch to the intended commit, rerun the deployment script, and follow the restart guidance below. This is the current private-development path and does not depend on a tag or release.
+- **HACS checkout/custom repository install:** update through HACS and restart when HACS reports the files are replaced. Do not mix it with direct rsync deployment.
+- **Future tagged release:** release archives are optional and are not currently automated. If tagged releases are later published, install/upgrade through HACS's release selection or copy only the `custom_components/panasonic_papagz_ble/` directory from the selected archive. A tag is never silently substituted when a source commit is explicitly deployed.
+
+## Reload or restart after development changes
+
+- **Full Home Assistant restart:** required after a first install, changing integration Python files, `manifest.json` requirements/dependencies, or Bluetooth metadata. Python custom-integration modules are not safely hot-replaced.
+- **Integration entry reload:** sufficient after changing an options value supported by the options flow, because no Bluetooth call is needed for that edit. A per-entry **Reload** can also retry an already-loaded entry after a transient setup failure.
+- **No HACS updater reload shortcut:** after HACS replaces code, use a full restart. Reloading an entity or automation is not a substitute for loading new custom-integration code.
+
+## Development tests
+
+Run all offline behavior at the public protocol, fake-GATT, deployment-script, and probe CLI seams:
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+The suite checks outgoing command bytes, config-flow behavior, Home Assistant climate behavior, transaction failures, script configuration safety, and probe write guards. It never contacts real Bluetooth hardware.
+
+## Live probe
+
+Install the separate optional dependency and run the safe default read-only inspection:
+
+```bash
+python3 -m pip install -e '.[probe]'
+papagz-probe
+```
+
+The read-only path discovers, connects, reads capability/identity/confirmed state, and disconnects. To perform a deliberately controlled reversible temperature test, follow the complete [live-probe workflow](docs/local-development.md#reversible-live-temperature-check). The probe records and guards both original temperature and power. A unit that started OFF requires a two-command, human-invoked restoration plan; a physical display disagreement is a stop point, not a cue to send another command.
+
+## Protocol reference
+
+The sanitized protocol, evidence labels, and exact captured golden frames are in [the protocol reference](docs/papagz-protocol-reference.md). Vendor JavaScript, temporary unpack paths, and machine-specific paths are not committed.
