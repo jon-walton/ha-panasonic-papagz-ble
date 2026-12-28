@@ -18,6 +18,7 @@ from .client import (
     PapagzClientError,
     UnconfirmedWriteError,
     UnsupportedTemperatureStepError,
+    validate_route,
 )
 from .config_entry import snapshot_entry_data
 from .const import DEFAULT_BEEP_ON_COMMAND, DOMAIN
@@ -504,19 +505,11 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
         try:
             async with self._transaction_lock:
                 snapshot = await self.client.async_read_snapshot()
-                if snapshot.capabilities.temperature_step != 1.0:
-                    raise UnsupportedTemperatureStepError(
-                        "this air conditioner uses an unsupported fractional temperature step"
-                    )
-                if (
-                    self._expected_identity is not None
-                    and snapshot.identity.dev_id != self._expected_identity.dev_id
-                ):
-                    raise IdentityMismatchError(
-                        "the BLE address resolved to a different PAPAGZ DevID; "
-                        f"expected {self._expected_identity.dev_id}, received "
-                        f"{snapshot.identity.dev_id}"
-                    )
+                validate_route(
+                    identity=snapshot.identity,
+                    capabilities=snapshot.capabilities,
+                    expected_identity=self._expected_identity,
+                )
                 snapshot = self._record_transaction_success(snapshot)
         except (IdentityMismatchError, UnsupportedTemperatureStepError) as exc:
             self._record_permanent_transaction_failure()

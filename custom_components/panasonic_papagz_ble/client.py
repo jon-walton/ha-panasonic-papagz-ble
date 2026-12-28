@@ -93,6 +93,34 @@ def _route_transaction_lock(hass: Any | None, address: str) -> asyncio.Lock:
     return locks.setdefault(address, asyncio.Lock())
 
 
+def validate_route(
+    *,
+    identity: Identity,
+    capabilities: Capabilities,
+    expected_identity: Identity | None = None,
+) -> None:
+    """Validate that a resolved BLE route matches the expected unit and step."""
+
+    if expected_identity is not None and identity.dev_id != expected_identity.dev_id:
+        raise IdentityMismatchError(
+            "the BLE address resolved to a different PAPAGZ DevID; "
+            f"expected {expected_identity.dev_id}, received {identity.dev_id}"
+        )
+    if capabilities.temperature_step != 1.0:
+        raise UnsupportedTemperatureStepError(
+            "this air conditioner uses an unsupported fractional temperature step"
+        )
+
+
+def _scale_state_temperature(
+    capabilities: Capabilities, state: ConfirmedState
+) -> ConfirmedState:
+    return replace(
+        state,
+        target_temperature=capabilities.decode_temperature(state.target_temperature),
+    )
+
+
 class PapagzClient:
     """Perform serialized, connect-on-demand transactions for one BLE address.
 
@@ -138,16 +166,11 @@ class PapagzClient:
         capabilities: Capabilities,
         expected_identity: Identity | None = None,
     ) -> None:
-        expected = expected_identity or self._expected_identity
-        if expected is not None and identity.dev_id != expected.dev_id:
-            raise IdentityMismatchError(
-                "the BLE address resolved to a different PAPAGZ DevID; "
-                f"expected {expected.dev_id}, received {identity.dev_id}"
-            )
-        if capabilities.temperature_step != 1.0:
-            raise UnsupportedTemperatureStepError(
-                "this air conditioner uses an unsupported fractional temperature step"
-            )
+        validate_route(
+            identity=identity,
+            capabilities=capabilities,
+            expected_identity=expected_identity or self._expected_identity,
+        )
 
     def _resolve_ble_device(self, ble_device: Any | None = None) -> Any:
         if ble_device is not None:
@@ -304,11 +327,8 @@ class PapagzClient:
                         capabilities=capabilities,
                         expected_identity=expected_identity,
                     )
-                    pre_write_state = replace(
-                        collection.state,
-                        target_temperature=capabilities.decode_temperature(
-                            collection.state.target_temperature
-                        ),
+                    pre_write_state = _scale_state_temperature(
+                        capabilities, collection.state
                     )
                     collection.expect(expected)
                     awaiting_confirmation = True
@@ -410,12 +430,7 @@ class PapagzClient:
                     raise UnconfirmedWriteError(
                         "the GATT write completed without a matching A1 confirmation"
                     )
-                return replace(
-                    collection.state,
-                    target_temperature=capabilities.decode_temperature(
-                        collection.state.target_temperature
-                    ),
-                )
+                return _scale_state_temperature(capabilities, collection.state)
             finally:
                 await self._cleanup_transport(transport, notify_started=notify_started)
 
@@ -490,12 +505,7 @@ class PapagzClient:
                 await self._cleanup_transport(transport, notify_started=notify_started)
 
             capability_payload = bytes(capability_bytes).decode("ascii").strip()
-            scaled_state = replace(
-                collection.state,
-                target_temperature=capabilities.decode_temperature(
-                    collection.state.target_temperature
-                ),
-            )
+            scaled_state = _scale_state_temperature(capabilities, collection.state)
             return AirConditionerSnapshot(
                 address=self.address,
                 identity=collection.identity,
