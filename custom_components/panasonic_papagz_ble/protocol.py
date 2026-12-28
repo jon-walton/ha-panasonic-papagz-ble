@@ -20,6 +20,10 @@ class MalformedFrameError(ProtocolError):
     """A frame cannot be decoded because its wire representation is invalid."""
 
 
+class IncompleteStateError(ProtocolError):
+    """A structurally valid A1 fragment omits required confirmed-state fields."""
+
+
 class HvacMode(StrEnum):
     """Confirmed air-conditioner running mode."""
 
@@ -562,10 +566,12 @@ def _decode_tlvs(payload: bytes, declared_count: int) -> dict[int, bytes]:
     return properties
 
 
-def _property_byte(properties: dict[int, bytes], epc: int, label: str) -> int:
+def _optional_property_byte(
+    properties: dict[int, bytes], epc: int, label: str
+) -> int | None:
     value = properties.get(epc)
     if value is None:
-        raise MalformedFrameError(f"required {label} property 0x{epc:04X} is missing")
+        return None
     if len(value) != 1:
         raise MalformedFrameError(
             f"{label} property 0x{epc:04X} must be 1 byte, got {len(value)}"
@@ -660,9 +666,9 @@ def _decode_illumination(properties: dict[int, bytes]) -> bool | None:
             f"illumination property 0xC101 must be 1 byte, got {len(value)}"
         )
     if value[0] == 0:
-        return False
-    if value[0] == 1:
         return True
+    if value[0] == 1:
+        return False
     return None
 
 
@@ -690,24 +696,64 @@ def decode_confirmed_state(frame: bytes | bytearray | memoryview) -> ConfirmedSt
     raw = bytes(frame)
     payload = _require_header(raw, 0xA1, "A1")
     properties = _decode_tlvs(payload, raw[2])
-    power_raw = _property_byte(properties, 0x8000, "power")
-    if power_raw not in (0x30, 0x31):
+    required_fields = (
+        (0x8000, "power"),
+        (0xB000, "mode"),
+        (0xB300, "target-temperature"),
+        (0xA000, "fan"),
+        (0xF401, "vertical-vane"),
+        (0x0D01, "horizontal-vane"),
+    )
+    required_raw = {
+        epc: _optional_property_byte(properties, epc, label)
+        for epc, label in required_fields
+    }
+    missing = [
+        f"{label} 0x{epc:04X}"
+        for epc, label in required_fields
+        if required_raw[epc] is None
+    ]
+
+    power_raw = required_raw[0x8000]
+    if power_raw is not None and power_raw not in (0x30, 0x31):
         raise MalformedFrameError(f"power property 0x8000 has unsupported value 0x{power_raw:02X}")
-    mode_raw = _property_byte(properties, 0xB000, "mode")
-    temperature_raw = _property_byte(properties, 0xB300, "target-temperature")
-    fan_raw = _property_byte(properties, 0xA000, "fan")
-    vertical_raw = _property_byte(properties, 0xF401, "vertical-vane")
-    horizontal_raw = _property_byte(properties, 0x0D01, "horizontal-vane")
+    mode_raw = required_raw[0xB000]
+    if mode_raw is not None:
+        mode = _mapped_property(_HVAC_MODES, mode_raw, "mode", 0xB000)
+    fan_raw = required_raw[0xA000]
+    if fan_raw is not None:
+        fan = _mapped_property(_FAN_MODES, fan_raw, "fan", 0xA000)
+    vertical_raw = required_raw[0xF401]
+    if vertical_raw is not None:
+        vertical_vane = _mapped_property(
+            _VERTICAL_VANE, vertical_raw, "vertical-vane", 0xF401
+        )
+    horizontal_raw = required_raw[0x0D01]
+    if horizontal_raw is not None:
+        horizontal_vane = _mapped_property(
+            _HORIZONTAL_VANE, horizontal_raw, "horizontal-vane", 0x0D01
+        )
     fault_active, error_code, run_forbidden = _decode_diagnostics(properties)
+    if missing:
+        raise IncompleteStateError(
+            "A1 confirmed-state fragment is missing required properties: "
+            + ", ".join(missing)
+        )
+
+    assert power_raw is not None
+    assert mode_raw is not None
+    temperature_raw = required_raw[0xB300]
+    assert temperature_raw is not None
+    assert fan_raw is not None
+    assert vertical_raw is not None
+    assert horizontal_raw is not None
     return ConfirmedState(
         power=power_raw == 0x30,
-        mode=_mapped_property(_HVAC_MODES, mode_raw, "mode", 0xB000),
+        mode=mode,
         target_temperature=float(temperature_raw),
-        fan=_mapped_property(_FAN_MODES, fan_raw, "fan", 0xA000),
-        vertical_vane=_mapped_property(_VERTICAL_VANE, vertical_raw, "vertical-vane", 0xF401),
-        horizontal_vane=_mapped_property(
-            _HORIZONTAL_VANE, horizontal_raw, "horizontal-vane", 0x0D01
-        ),
+        fan=fan,
+        vertical_vane=vertical_vane,
+        horizontal_vane=horizontal_vane,
         boost=_decode_preset_bit(properties, 0x6F01),
         sleep=_decode_preset_bit(properties, 0x6D01),
         moist_cool=_decode_preset_bit(properties, 0x6E01),
@@ -1035,7 +1081,7 @@ def encode_command(
 
     if intent.illumination is not None:
         _set_tlv(
-            properties, 0xC101, b"\x01" if intent.illumination else b"\x00"
+            properties, 0xC101, b"\x00" if intent.illumination else b"\x01"
         )
     if intent.aux_heat is not None:
         _set_tlv(properties, 0x6C01, b"\x01" if intent.aux_heat else b"\x00")

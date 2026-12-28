@@ -185,7 +185,7 @@ Pay close attention to value byte lengths: several EPCs require 2 or 3 bytes on 
 | `6F01` | `COLD_OR_HOT` | 1 | `0x01` = ON, `0x00` = OFF | `01` | `00` | Powerful Cool (in Cool mode) or Powerful Heat (in Heat mode); mutually exclusive with Sleep and Moist Cool |
 | `6E01` | `MOIST_COLD` | 1 | `0x01` = ON, `0x00` = OFF | `01` | `00` | Moist Cool (`柔湿制冷`); requires Cool mode, disables Powerful/Sleep/Aux Heat |
 | `6D01` | `SLEEP` | 1 | `0x01` = ON, `0x00` = OFF | `01` | `00` | Requires power ON; mini app also sets `WIND_SET = VOL0`, `ILLUMINATION = 01`, and disables Powerful/Moist Cool |
-| `C101` | `ILLUMINATION` | 1 | `0x01` = ON, `0x00` = OFF | `01` | `00` | Panel display illumination toggle (used on `CS-Y18KT10N`) |
+| `C101` | `ILLUMINATION` | 1 | `0x00` = panel lit / public ON, `0x01` = panel dim / public OFF | `00` | `01` | Panel display illumination uses inverse wire polarity on the verified `CS-Y18KT10N` |
 | `1401` | `LED_SET` | 1 | `0x01` = ON, `0x00` = OFF | `01` | `00` | Alternate LED toggle on models where `X3[0] == 1` |
 | `6B01` | `STERILIZATION` | 1 | `0x01` = ON, `0x00` = OFF | `01` | `00` | Sterilization mode |
 | `C001` | `OUT_WET` | 1 | `0x01` = ON, `0x00` = OFF | `01` | `00` | Away dehumidification mode |
@@ -227,7 +227,7 @@ Replicate these multi-property writes so the indoor unit's firmware accepts stat
    - Turning OFF standalone nanoeX: send `RUN_STATUS = 0x31`, `RUN_MODE = 0x45`, `NANOE = 2000`, `ALONE_NANOE = 01`.
 5. **Enabling Powerful (`6F01`):** Set `RUN_MODE` (Cool or Heat), `WARN_SET`, `AUXILIARY_HEAT` (`00` for Cool, `01` for Heat), `ALONE_NANOE = 00`, `COLD_OR_HOT = 01`, `MOIST_COLD = 00`, `SLEEP = 00`, `RUN_STATUS = 30`.
 6. **Enabling Moist Cool (`6E01`):** Set `RUN_STATUS = 30`, `RUN_MODE = 42` (Cool), `MOIST_COLD = 01`, `COLD_OR_HOT = 00`, `SLEEP = 00`, `ALONE_NANOE = 00`, `WARN_SET = <cool_temp>`, `AUXILIARY_HEAT = 00`.
-7. **Enabling Sleep (`6D01`):** Requires AC ON. Set `SLEEP = 01`, `COLD_OR_HOT = 00`, `MOIST_COLD = 00`, `WIND_SET = 31` (VOL0), `RUN_STATUS = 30`, `ILLUMINATION = 01`.
+7. **Enabling Sleep (`6D01`):** Requires AC ON. Set `SLEEP = 01`, `COLD_OR_HOT = 00`, `MOIST_COLD = 00`, `WIND_SET = 31` (VOL0), `RUN_STATUS = 30`, `ILLUMINATION = 01` (wire value for public panel OFF/dim).
 
 ---
 
