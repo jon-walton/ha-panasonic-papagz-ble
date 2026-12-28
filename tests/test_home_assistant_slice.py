@@ -59,6 +59,9 @@ class ClimateEntityFeature:
     TARGET_TEMPERATURE = 1
     TURN_ON = 2
     TURN_OFF = 4
+    FAN_MODE = 8
+    SWING_MODE = 16
+    SWING_HORIZONTAL_MODE = 32
 
     def __new__(cls, value):
         return value
@@ -265,10 +268,12 @@ class ControlGatt:
         initial_state: bytes,
         confirmations: tuple[bytes, ...],
         write_error: Exception | None = None,
+        capability_payload: bytes = b"0,83,228,46,0,0",
     ) -> None:
         self.initial_state = initial_state
         self.confirmations = confirmations
         self.write_error = write_error
+        self.capability_payload = capability_payload
         self.callback = None
         self.writes: list[tuple[str, bytes, bool | None]] = []
 
@@ -279,7 +284,7 @@ class ControlGatt:
         assert self.callback is not None
         self.callback(None, bytearray(B1))
         self.callback(None, bytearray(self.initial_state))
-        return b"0,83,228,46,0,0"
+        return self.capability_payload
 
     async def write_gatt_char(self, uuid: str, data: bytes, *, response: bool | None = None) -> None:
         self.writes.append((uuid, bytes(data), response))
@@ -536,6 +541,268 @@ async def _resolved(value):
 
 
 class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
+    async def test_climate_exposes_capability_derived_airflow_state_while_off(self) -> None:
+        transport = DiscoveryGatt((B1, A1_OFF))
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(transport),
+                indication_timeout=0.01,
+            ),
+        )
+        await coordinator.async_refresh()
+
+        entity = PAPAGZClimate(coordinator)
+
+        self.assertEqual(entity.fan_mode, "auto")
+        self.assertEqual(entity.swing_mode, "pos_1")
+        self.assertEqual(entity.swing_horizontal_mode, "center")
+        self.assertEqual(
+            entity.fan_modes,
+            ["auto", "quiet", "low", "medium", "high", "turbo"],
+        )
+        self.assertEqual(
+            entity.swing_modes,
+            ["auto", "swing", "pos_1", "pos_2", "pos_3", "pos_4", "pos_5", "stop"],
+        )
+        self.assertEqual(
+            entity.swing_horizontal_modes,
+            [
+                "auto",
+                "swing",
+                "center",
+                "far_left",
+                "mid_left",
+                "mid_right",
+                "far_right",
+                "wide",
+                "stop",
+            ],
+        )
+        self.assertTrue(entity.supported_features & ClimateEntityFeature.FAN_MODE)
+        self.assertTrue(entity.supported_features & ClimateEntityFeature.SWING_MODE)
+        self.assertTrue(
+            entity.supported_features & ClimateEntityFeature.SWING_HORIZONTAL_MODE
+        )
+
+    async def test_unsupported_airflow_services_fail_before_fake_gatt_write(self) -> None:
+        transport = ControlGatt(
+            initial_state=A1_OFF,
+            confirmations=(),
+            capability_payload=b"2,67,228,46,0,0",
+        )
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(transport),
+                indication_timeout=0.01,
+            ),
+            command_coalesce_delay=0.01,
+        )
+        await coordinator.async_refresh()
+        entity = PAPAGZClimate(coordinator)
+
+        self.assertEqual(entity.fan_modes, ["auto", "low", "medium", "high"])
+        self.assertEqual(entity.swing_horizontal_modes, [])
+        self.assertFalse(
+            entity.supported_features & ClimateEntityFeature.SWING_HORIZONTAL_MODE
+        )
+        with self.assertRaisesRegex(ServiceValidationError, "unsupported fan mode"):
+            await entity.async_set_fan_mode("quiet")
+        with self.assertRaisesRegex(ServiceValidationError, "unsupported horizontal"):
+            await entity.async_set_swing_horizontal_mode("center")
+        self.assertEqual(transport.writes, [])
+
+    async def test_fan_change_while_confirmed_off_is_rejected_without_writing(self) -> None:
+        transport = ControlGatt(initial_state=A1_OFF, confirmations=())
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(transport),
+                indication_timeout=0.01,
+            ),
+            command_coalesce_delay=0.01,
+        )
+        await coordinator.async_refresh()
+
+        with self.assertRaisesRegex(ServiceValidationError, "confirmed off"):
+            await PAPAGZClimate(coordinator).async_set_fan_mode("low")
+
+        self.assertEqual(transport.writes, [])
+
+    async def test_every_fan_mode_writes_complete_beep_and_silent_frames(self) -> None:
+        cases = (
+            ("auto", 0x41),
+            ("quiet", 0x31),
+            ("low", 0x32),
+            ("medium", 0x34),
+            ("high", 0x36),
+            ("turbo", 0x37),
+        )
+        for beep in (True, False):
+            for requested, raw in cases:
+                with self.subTest(beep=beep, requested=requested):
+                    confirmation = A1.replace(
+                        bytes.fromhex("a0000141"), bytes((0xA0, 0, 1, raw))
+                    )
+                    transport = ControlGatt(
+                        initial_state=A1, confirmations=(confirmation,)
+                    )
+                    coordinator = PAPAGZCoordinator(
+                        None,
+                        "address-one",
+                        client=PapagzClient(
+                            address="address-one",
+                            ble_device=object(),
+                            connector=lambda *_args, **_kwargs: _resolved(transport),
+                            indication_timeout=0.01,
+                        ),
+                        beep_on_command=beep,
+                    )
+                    await coordinator.async_refresh()
+
+                    await PAPAGZClimate(coordinator).async_set_fan_mode(requested)
+
+                    payload = bytes((0xA0, 0, 1, raw)) + bytes.fromhex("80000130")
+                    if beep:
+                        expected = bytes((0xA0, 12, 3)) + payload + bytes.fromhex(
+                            "d0000141"
+                        )
+                    else:
+                        expected = bytes((0xA0, 8, 2)) + payload
+                    self.assertEqual(transport.writes[0][1], expected)
+
+    async def test_off_vane_write_waits_for_readback_that_preserves_power(self) -> None:
+        requested = A1.replace(
+            bytes.fromhex("f4010141"), bytes.fromhex("f4010147")
+        )
+        preserved_off = A1_OFF.replace(
+            bytes.fromhex("f4010141"), bytes.fromhex("f4010147")
+        )
+        transport = ControlGatt(
+            initial_state=A1_OFF, confirmations=(requested, preserved_off)
+        )
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(transport),
+                indication_timeout=0.01,
+            ),
+            command_coalesce_delay=0.01,
+        )
+        await coordinator.async_refresh()
+
+        await PAPAGZClimate(coordinator).async_set_swing_mode("swing")
+
+        self.assertFalse(coordinator.data.state.power)
+        self.assertEqual(coordinator.data.state.vertical_vane.value, "swing")
+
+    async def test_off_vane_readback_that_changes_power_is_not_confirmed(self) -> None:
+        unexpected_on = A1.replace(
+            bytes.fromhex("f4010141"), bytes.fromhex("f4010147")
+        )
+        transport = ControlGatt(initial_state=A1_OFF, confirmations=(unexpected_on,))
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(transport),
+                indication_timeout=0.01,
+            ),
+            command_coalesce_delay=0.01,
+        )
+        await coordinator.async_refresh()
+
+        with self.assertRaisesRegex(HomeAssistantError, "without a matching A1"):
+            await PAPAGZClimate(coordinator).async_set_swing_mode("swing")
+
+        self.assertFalse(coordinator.data.state.power)
+        self.assertEqual(coordinator.data.state.vertical_vane.value, "pos_1")
+        self.assertEqual(len(transport.writes), 1)
+
+    async def test_every_vane_mode_preserves_off_with_complete_beep_and_silent_frames(self) -> None:
+        vertical_cases = (
+            ("auto", 0x46),
+            ("swing", 0x47),
+            ("pos_1", 0x41),
+            ("pos_2", 0x44),
+            ("pos_3", 0x43),
+            ("pos_4", 0x45),
+            ("pos_5", 0x42),
+            ("stop", 0x40),
+        )
+        horizontal_cases = (
+            ("auto", 0x40),
+            ("swing", 0x44),
+            ("center", 0x43),
+            ("far_left", 0x42),
+            ("mid_left", 0x6C),
+            ("mid_right", 0x57),
+            ("far_right", 0x41),
+            ("wide", 0x61),
+            ("stop", 0x45),
+        )
+        dimensions = (
+            ("vertical", 0xF401, vertical_cases, "f4010141"),
+            ("horizontal", 0x0D01, horizontal_cases, "0d010143"),
+        )
+        for beep in (True, False):
+            for dimension, epc, cases, initial_hex in dimensions:
+                for requested, raw in cases:
+                    with self.subTest(
+                        beep=beep, dimension=dimension, requested=requested
+                    ):
+                        initial_tlv = bytes.fromhex(initial_hex)
+                        requested_tlv = epc.to_bytes(2, "big") + bytes((1, raw))
+                        confirmation = A1_OFF.replace(initial_tlv, requested_tlv)
+                        transport = ControlGatt(
+                            initial_state=A1_OFF, confirmations=(confirmation,)
+                        )
+                        coordinator = PAPAGZCoordinator(
+                            None,
+                            "address-one",
+                            client=PapagzClient(
+                                address="address-one",
+                                ble_device=object(),
+                                connector=lambda *_args, **_kwargs: _resolved(transport),
+                                indication_timeout=0.01,
+                            ),
+                            command_coalesce_delay=0.01,
+                            beep_on_command=beep,
+                        )
+                        await coordinator.async_refresh()
+                        entity = PAPAGZClimate(coordinator)
+
+                        if dimension == "vertical":
+                            await entity.async_set_swing_mode(requested)
+                        else:
+                            await entity.async_set_swing_horizontal_mode(requested)
+
+                        if beep:
+                            expected = (
+                                bytes((0xA0, 8, 2))
+                                + requested_tlv
+                                + bytes.fromhex("d0000141")
+                            )
+                        else:
+                            expected = bytes((0xA0, 4, 1)) + requested_tlv
+                        self.assertEqual(transport.writes[0][1], expected)
+                        self.assertFalse(entity.coordinator.data.state.power)
+
     async def test_power_on_writes_beep_enabled_frame_and_commits_matching_confirmation(self) -> None:
         transport = ControlGatt(initial_state=A1_OFF, confirmations=(A1,))
         coordinator = PAPAGZCoordinator(
@@ -833,6 +1100,51 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(entity.hvac_mode, HVACMode.COOL)
         self.assertEqual(entity.native_target_temperature, 21.0)
+
+    async def test_mode_fan_and_vane_share_one_complete_coalesced_write(self) -> None:
+        confirmation = A1.replace(
+            bytes.fromhex("b0000143"), bytes.fromhex("b0000142")
+        )
+        confirmation = confirmation.replace(
+            bytes.fromhex("a0000141"), bytes.fromhex("a0000132")
+        )
+        confirmation = confirmation.replace(
+            bytes.fromhex("f4010141"), bytes.fromhex("f4010142")
+        )
+        transport = ControlGatt(initial_state=A1, confirmations=(confirmation,))
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(transport),
+                indication_timeout=0.01,
+            ),
+            command_coalesce_delay=0.01,
+        )
+        await coordinator.async_refresh()
+        entity = PAPAGZClimate(coordinator)
+
+        await asyncio.gather(
+            entity.async_set_hvac_mode(HVACMode.COOL),
+            entity.async_set_fan_mode("low"),
+            entity.async_set_swing_mode("pos_5"),
+        )
+
+        self.assertEqual(
+            transport.writes,
+            [(
+                "0000b006-0000-1000-8000-00805f9b34fb",
+                bytes.fromhex(
+                    "a01c07b3000113a0000132f401014280000130b0000142c4010100d0000141"
+                ),
+                True,
+            )],
+        )
+        self.assertEqual(entity.hvac_mode, HVACMode.COOL)
+        self.assertEqual(entity.fan_mode, "low")
+        self.assertEqual(entity.swing_mode, "pos_5")
 
     async def test_cool_then_temperature_coalesces_from_confirmed_fan_only(self) -> None:
         fan_only = A1.replace(bytes.fromhex("b0000143"), bytes.fromhex("b0000145"))
