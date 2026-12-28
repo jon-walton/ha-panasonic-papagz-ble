@@ -1,4 +1,11 @@
 {
+  "entity": {
+    "button": {
+      "rescan": {
+        "name": "Rescan BLE route"
+      }
+    }
+  },
   "options": {
     "step": {
       "init": {

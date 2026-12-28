@@ -42,6 +42,10 @@ class FakeClimateEntity:
         return None
 
 
+class FakeButtonEntity:
+    pass
+
+
 class HVACMode:
     OFF = "off"
     AUTO = "auto"
@@ -75,6 +79,7 @@ if "homeassistant" not in sys.modules:
             "homeassistant.helpers.update_coordinator"
         ),
         "homeassistant.components": ModuleType("homeassistant.components"),
+        "homeassistant.components.button": ModuleType("homeassistant.components.button"),
         "homeassistant.components.climate": ModuleType("homeassistant.components.climate"),
         "homeassistant.components.climate.const": ModuleType(
             "homeassistant.components.climate.const"
@@ -174,11 +179,14 @@ if "homeassistant" not in sys.modules:
         FakeCoordinatorEntity
     )
     modules["homeassistant.helpers.update_coordinator"].UpdateFailed = RuntimeError
+    modules["homeassistant.components.button"].ButtonEntity = FakeButtonEntity
     modules["homeassistant.components.climate"].ClimateEntity = FakeClimateEntity
     modules["homeassistant.components.climate.const"].ClimateEntityFeature = ClimateEntityFeature
     modules["homeassistant.components.climate.const"].HVACMode = HVACMode
     modules["homeassistant.const"].UnitOfTemperature = UnitOfTemperature
-    modules["homeassistant.const"].Platform = SimpleNamespace(CLIMATE="climate")
+    modules["homeassistant.const"].Platform = SimpleNamespace(
+        CLIMATE="climate", BUTTON="button"
+    )
     sys.modules.update(modules)
 
 
@@ -192,7 +200,9 @@ from custom_components.panasonic_papagz_ble.config_flow import (  # noqa: E402
     PAPAGZOptionsFlow,
 )
 from custom_components.panasonic_papagz_ble.coordinator import PAPAGZCoordinator  # noqa: E402
+from custom_components.panasonic_papagz_ble.button import PAPAGZRescanButton  # noqa: E402
 from custom_components.panasonic_papagz_ble.climate import PAPAGZClimate  # noqa: E402
+from custom_components.panasonic_papagz_ble.protocol import Identity  # noqa: E402
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError  # noqa: E402
 B1 = bytes.fromhex(
     "b12c017b22446576494422203a20224238313244414641343443435f"
@@ -283,6 +293,24 @@ class ControlGatt:
 
     async def disconnect(self) -> None:
         pass
+
+
+class ReadOnlyRescanGatt(DiscoveryGatt):
+    """A discovery transport that records and rejects every possible write."""
+
+    def __init__(self, frames: tuple[bytes, ...]) -> None:
+        super().__init__(frames)
+        self.writes: list[tuple[str, bytes, bool | None]] = []
+        self.disconnected = False
+
+    async def write_gatt_char(
+        self, uuid: str, data: bytes, *, response: bool | None = None
+    ) -> None:
+        self.writes.append((uuid, bytes(data), response))
+        raise AssertionError("manual rescan must never write")
+
+    async def disconnect(self) -> None:
+        self.disconnected = True
 
 
 class ConfigFlowTests(unittest.IsolatedAsyncioTestCase):
@@ -1177,6 +1205,281 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(entity.hvac_mode, HVACMode.DRY)
 
+    async def test_rescan_button_replaces_route_without_writing_and_recovers_entity(self) -> None:
+        outcomes = iter((
+            DiscoveryGatt((B1, A1)),
+            OSError("first failure"),
+            OSError("second failure"),
+            OSError("third failure"),
+        ))
+
+        async def old_connector(*_args, **_kwargs):
+            outcome = next(outcomes)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+        candidate = ReadOnlyRescanGatt((B1, A1))
+        old_client = PapagzClient(
+            address="old-route",
+            ble_device=object(),
+            connector=old_connector,
+            indication_timeout=0.01,
+        )
+        entry = SimpleNamespace(
+            entry_id="entry-one",
+            unique_id="B812DAFA44CC_0900_CS-Y18KT10N",
+            data={"address": "old-route"},
+        )
+
+        class FakeConfigEntries:
+            def __init__(self) -> None:
+                self.updates = []
+
+            def async_update_entry(self, updated_entry, **kwargs) -> None:
+                self.updates.append((updated_entry, kwargs))
+                updated_entry.data = kwargs["data"]
+
+        config_entries = FakeConfigEntries()
+
+        async def discovery_factory():
+            yield SimpleNamespace(
+                address="new-route",
+                name="PAPAGZ#",
+                device=object(),
+                connectable=True,
+            )
+
+        coordinator = PAPAGZCoordinator(
+            SimpleNamespace(config_entries=config_entries),
+            "old-route",
+            client=old_client,
+            expected_identity=Identity(
+                dev_id="B812DAFA44CC_0900_CS-Y18KT10N",
+                mac="B8:12:DA:FA:44:CC",
+                category="0900",
+                model="CS-Y18KT10N",
+            ),
+            config_entry=entry,
+            discovery_factory=discovery_factory,
+            client_factory=lambda **kwargs: PapagzClient(
+                **kwargs,
+                connector=lambda *_args, **_kwargs: _resolved(candidate),
+                indication_timeout=0.01,
+            ),
+        )
+        await coordinator.async_refresh()
+        entity = PAPAGZClimate(coordinator)
+        for _ in range(3):
+            with self.assertRaises(RuntimeError):
+                await coordinator.async_refresh()
+        self.assertFalse(entity.available)
+
+        await PAPAGZRescanButton(coordinator).async_press()
+
+        self.assertTrue(entity.available)
+        self.assertEqual(coordinator.address, "new-route")
+        self.assertEqual(entry.data["address"], "new-route")
+        self.assertEqual(len(config_entries.updates), 1)
+        self.assertEqual(candidate.writes, [])
+        self.assertTrue(candidate.disconnected)
+        self.assertEqual(entity.unique_id, "B812DAFA44CC_0900_CS-Y18KT10N")
+
+    async def test_rescan_button_rejects_mismatched_dev_id_without_changing_route_or_state(self) -> None:
+        original = DiscoveryGatt((B1, A1))
+        old_client = PapagzClient(
+            address="old-route",
+            ble_device=object(),
+            connector=lambda *_args, **_kwargs: _resolved(original),
+            indication_timeout=0.01,
+        )
+        mismatched = ReadOnlyRescanGatt(
+            (b1_for("AAAAAAAAAAAA_0900_CS-Y18KT10N"), A1)
+        )
+        entry = SimpleNamespace(
+            entry_id="entry-one",
+            unique_id="B812DAFA44CC_0900_CS-Y18KT10N",
+            data={"address": "old-route"},
+        )
+
+        class FakeConfigEntries:
+            def async_update_entry(self, *_args, **_kwargs) -> None:
+                self.fail("a mismatched identity must not update the entry")
+
+            def fail(self, message):
+                raise AssertionError(message)
+
+        async def discovery_factory():
+            yield SimpleNamespace(
+                address="wrong-route",
+                name="PAPAGZ-CS",
+                device=object(),
+                connectable=True,
+            )
+
+        coordinator = PAPAGZCoordinator(
+            SimpleNamespace(config_entries=FakeConfigEntries()),
+            "old-route",
+            client=old_client,
+            expected_identity=Identity(
+                dev_id="B812DAFA44CC_0900_CS-Y18KT10N",
+                mac="B8:12:DA:FA:44:CC",
+                category="0900",
+                model="CS-Y18KT10N",
+            ),
+            config_entry=entry,
+            discovery_factory=discovery_factory,
+            client_factory=lambda **kwargs: PapagzClient(
+                **kwargs,
+                connector=lambda *_args, **_kwargs: _resolved(mismatched),
+                indication_timeout=0.01,
+            ),
+        )
+        await coordinator.async_refresh()
+        confirmed_snapshot = coordinator.data
+
+        with self.assertRaisesRegex(HomeAssistantError, "different PAPAGZ DevID"):
+            await PAPAGZRescanButton(coordinator).async_press()
+
+        self.assertIs(coordinator.data, confirmed_snapshot)
+        self.assertIs(coordinator.client, old_client)
+        self.assertEqual(coordinator.address, "old-route")
+        self.assertEqual(entry.data["address"], "old-route")
+        self.assertEqual(mismatched.writes, [])
+
+    async def test_rescan_button_requires_b1_and_a1_before_committing_and_keeps_state(self) -> None:
+        original = DiscoveryGatt((B1, A1))
+        old_client = PapagzClient(
+            address="old-route",
+            ble_device=object(),
+            connector=lambda *_args, **_kwargs: _resolved(original),
+            indication_timeout=0.01,
+        )
+        incomplete = ReadOnlyRescanGatt((B1,))
+        entry = SimpleNamespace(
+            entry_id="entry-one",
+            unique_id="B812DAFA44CC_0900_CS-Y18KT10N",
+            data={"address": "old-route"},
+        )
+
+        class FakeConfigEntries:
+            def async_update_entry(self, *_args, **_kwargs) -> None:
+                raise AssertionError("incomplete snapshots must not update the entry")
+
+        async def discovery_factory():
+            yield SimpleNamespace(
+                address="incomplete-route",
+                name="PAPAGZ#",
+                device=object(),
+                connectable=True,
+            )
+
+        coordinator = PAPAGZCoordinator(
+            SimpleNamespace(config_entries=FakeConfigEntries()),
+            "old-route",
+            client=old_client,
+            expected_identity=Identity(
+                dev_id="B812DAFA44CC_0900_CS-Y18KT10N",
+                mac="B8:12:DA:FA:44:CC",
+                category="0900",
+                model="CS-Y18KT10N",
+            ),
+            config_entry=entry,
+            discovery_factory=discovery_factory,
+            client_factory=lambda **kwargs: PapagzClient(
+                **kwargs,
+                connector=lambda *_args, **_kwargs: _resolved(incomplete),
+                indication_timeout=0.01,
+            ),
+        )
+        await coordinator.async_refresh()
+        confirmed_snapshot = coordinator.data
+
+        with self.assertRaisesRegex(HomeAssistantError, "complete B1.*A1"):
+            await PAPAGZRescanButton(coordinator).async_press()
+
+        self.assertIs(coordinator.data, confirmed_snapshot)
+        self.assertEqual(coordinator.address, "old-route")
+        self.assertEqual(incomplete.writes, [])
+
+    async def test_concurrent_rescan_buttons_share_one_active_discovery_transaction(self) -> None:
+        original = DiscoveryGatt((B1, A1))
+        candidate = ReadOnlyRescanGatt((B1, A1))
+        old_client = PapagzClient(
+            address="old-route",
+            ble_device=object(),
+            connector=lambda *_args, **_kwargs: _resolved(original),
+            indication_timeout=0.01,
+        )
+        entry = SimpleNamespace(
+            entry_id="entry-one",
+            unique_id="B812DAFA44CC_0900_CS-Y18KT10N",
+            data={"address": "old-route"},
+        )
+        discovery_started = asyncio.Event()
+        release_discovery = asyncio.Event()
+        discovery_calls = 0
+        candidate_calls = 0
+
+        class FakeConfigEntries:
+            def __init__(self) -> None:
+                self.updates = 0
+
+            def async_update_entry(self, updated_entry, *, data) -> None:
+                self.updates += 1
+                updated_entry.data = data
+
+        config_entries = FakeConfigEntries()
+
+        async def discovery_factory():
+            nonlocal discovery_calls
+            discovery_calls += 1
+            discovery_started.set()
+            await release_discovery.wait()
+            yield SimpleNamespace(
+                address="new-route",
+                name="PAPAGZ#",
+                device=object(),
+                connectable=True,
+            )
+
+        def client_factory(**kwargs):
+            nonlocal candidate_calls
+            candidate_calls += 1
+            return PapagzClient(
+                **kwargs,
+                connector=lambda *_args, **_kwargs: _resolved(candidate),
+                indication_timeout=0.01,
+            )
+
+        coordinator = PAPAGZCoordinator(
+            SimpleNamespace(config_entries=config_entries),
+            "old-route",
+            client=old_client,
+            expected_identity=Identity(
+                dev_id="B812DAFA44CC_0900_CS-Y18KT10N",
+                mac="B8:12:DA:FA:44:CC",
+                category="0900",
+                model="CS-Y18KT10N",
+            ),
+            config_entry=entry,
+            discovery_factory=discovery_factory,
+            client_factory=client_factory,
+        )
+        await coordinator.async_refresh()
+        button = PAPAGZRescanButton(coordinator)
+
+        first = asyncio.create_task(button.async_press())
+        second = asyncio.create_task(button.async_press())
+        await discovery_started.wait()
+        release_discovery.set()
+        await asyncio.gather(first, second)
+
+        self.assertEqual(discovery_calls, 1)
+        self.assertEqual(candidate_calls, 1)
+        self.assertEqual(config_entries.updates, 1)
+        self.assertEqual(candidate.writes, [])
+
     async def test_entries_have_independent_coordinator_state(self) -> None:
         first_transport = DiscoveryGatt((b1_for("AAAAAAAAAAAA_0900_CS-Y18KT10N"), A1))
         second_transport = DiscoveryGatt((b1_for("BBBBBBBBBBBB_0900_CS-Y18KT10N"), A1_OFF))
@@ -1303,6 +1606,14 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
                 root
                 / "custom_components/panasonic_papagz_ble/translations/en.json"
             ).read_text()
+        )
+        self.assertEqual(
+            strings["entity"]["button"]["rescan"]["name"],
+            "Rescan BLE route",
+        )
+        self.assertEqual(
+            translation["entity"]["button"]["rescan"]["name"],
+            "Rescan BLE route",
         )
         friendly_label = "Beep when sending a command"
         self.assertEqual(

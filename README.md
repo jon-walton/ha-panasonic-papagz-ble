@@ -63,6 +63,12 @@ Run the repository's complete offline gate at the public protocol, fake-GATT, de
 
 It verifies `uv.lock`, then runs all unit tests, Python compilation, JSON parsing, shell syntax checks, and `git diff --check`. The committed lockfile makes the optional `papagz-probe` tooling reproducible; Home Assistant still installs runtime requirements from the custom integration's `manifest.json`. The tests cover outgoing command bytes, config-flow behavior, Home Assistant climate behavior, transaction failures, script configuration safety, and probe write guards. They never contact real Bluetooth hardware.
 
+## Recovering an unavailable air conditioner
+
+Each configured air conditioner exposes a **Rescan BLE route** button on its Home Assistant device. Use it after changing the unit's Wi-Fi/Bluetooth mode or when radio contention has left the integration unavailable. The action performs fresh active Bluetooth discovery, opens short-lived read-only GATT sessions, and accepts a route only after its B1 DevID and A1 confirmed state match the existing config entry. It does not create another entry or change any air-conditioner setting.
+
+Before pressing the button, close WeChat or any other single-client BLE session that may be connected to the air conditioner. The air conditioner's Wi-Fi-light state is only an indicator; toggling or observing that light is not itself a recovery command. A failed rescan leaves the prior address and confirmed state unchanged and reports the reason in Home Assistant.
+
 ## Live probe
 
 Install the separate optional dependency and run the safe default read-only inspection:

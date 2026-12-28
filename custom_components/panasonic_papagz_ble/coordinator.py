@@ -11,7 +11,17 @@ from typing import Any, Callable
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .client import AirConditionerSnapshot, PapagzClient, PapagzClientError
-from .const import DEFAULT_BEEP_ON_COMMAND, DOMAIN
+from .const import (
+    CONF_ADDRESS,
+    CONF_CATEGORY,
+    CONF_DEV_ID,
+    CONF_MAC,
+    CONF_MODEL,
+    DEFAULT_BEEP_ON_COMMAND,
+    DOMAIN,
+)
+from .discovery import async_discover_papagz
+from .probe import is_papagz_name
 from .protocol import CommandIntent, HvacMode, Identity, ProtocolError, encode_command
 
 _LOGGER = logging.getLogger(__name__)
@@ -19,6 +29,10 @@ _LOGGER = logging.getLogger(__name__)
 
 class CommandValidationError(ValueError):
     """A command request cannot be encoded meaningfully."""
+
+
+class RescanError(RuntimeError):
+    """A recovery rescan did not establish a safe replacement route."""
 
 
 class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
@@ -33,6 +47,9 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
         command_coalesce_delay: float = 0.25,
         beep_on_command: bool | Callable[[], bool] = DEFAULT_BEEP_ON_COMMAND,
         expected_identity: Identity | None = None,
+        config_entry: Any | None = None,
+        discovery_factory: Callable[[], Any] | None = None,
+        client_factory: Callable[..., PapagzClient] | None = None,
     ) -> None:
         super().__init__(
             hass,
@@ -41,7 +58,14 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
             update_interval=timedelta(minutes=5),
         )
         self.address = address
-        self.client = client or PapagzClient(address=address, hass=hass)
+        self._hass = hass
+        self._config_entry = config_entry
+        self._client_factory = client_factory or PapagzClient
+        self._discovery_factory = discovery_factory or (
+            lambda: async_discover_papagz(hass)
+        )
+        self.client = client or self._client_factory(address=address, hass=hass)
+        self._rescan_task: asyncio.Task[None] | None = None
         self._command_coalesce_delay = command_coalesce_delay
         self._beep_on_command = beep_on_command
         self.identity = expected_identity
@@ -216,6 +240,116 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
                 if not waiter.done():
                     waiter.cancel()
             raise
+
+    async def async_rescan(self) -> None:
+        """Coalesce manual reconnect requests onto one read-only rescan."""
+
+        task = self._rescan_task
+        if task is None or task.done():
+            task = asyncio.create_task(self._async_rescan())
+            self._rescan_task = task
+        try:
+            await asyncio.shield(task)
+        finally:
+            if task.done() and self._rescan_task is task:
+                self._rescan_task = None
+
+    async def _async_rescan(self) -> None:
+        """Discover, validate, and atomically commit a matching BLE route."""
+
+        expected = self._expected_identity
+        if expected is None:
+            raise RescanError("the config entry has no expected PAPAGZ DevID")
+        if self._config_entry is None or self._hass is None:
+            raise RescanError("the PAPAGZ config entry is not available for recovery")
+
+        async with self._transaction_lock:
+            saw_candidate = False
+            saw_mismatch = False
+            candidate_errors: list[str] = []
+            seen_addresses: set[str] = set()
+            discovery = self._discovery_factory()
+            try:
+                async for advertisement in discovery:
+                    address = getattr(advertisement, "address", None)
+                    name = getattr(advertisement, "name", None)
+                    device = getattr(advertisement, "device", None)
+                    if (
+                        not address
+                        or address in seen_addresses
+                        or not getattr(advertisement, "connectable", True)
+                        or not is_papagz_name(name)
+                    ):
+                        continue
+                    seen_addresses.add(address)
+                    saw_candidate = True
+                    candidate_client = self._client_factory(
+                        address=address,
+                        hass=self._hass,
+                        ble_device=device,
+                    )
+                    try:
+                        snapshot = await candidate_client.async_read_snapshot()
+                    except Exception as exc:
+                        candidate_errors.append(f"{address}: {exc}")
+                        continue
+                    if snapshot.identity.dev_id != expected.dev_id:
+                        saw_mismatch = True
+                        candidate_errors.append(
+                            f"{address} reported {snapshot.identity.dev_id}"
+                        )
+                        continue
+                    if snapshot.capabilities.temperature_step != 1.0:
+                        candidate_errors.append(
+                            f"{address} uses an unsupported fractional temperature step"
+                        )
+                        continue
+
+                    data = dict(self._config_entry.data)
+                    data.update(
+                        {
+                            CONF_ADDRESS: address,
+                            CONF_DEV_ID: snapshot.identity.dev_id,
+                            CONF_MAC: snapshot.identity.mac,
+                            CONF_CATEGORY: snapshot.identity.category,
+                            CONF_MODEL: snapshot.identity.model,
+                        }
+                    )
+                    self._hass.config_entries.async_update_entry(
+                        self._config_entry,
+                        data=data,
+                    )
+                    self.address = address
+                    self.client = candidate_client
+                    self._record_transaction_success(snapshot)
+                    self.async_set_updated_data(snapshot)
+                    _LOGGER.info(
+                        "PAPAGZ %s recovered at newly discovered BLE route %s",
+                        expected.dev_id,
+                        address,
+                    )
+                    return
+            finally:
+                close = getattr(discovery, "aclose", None)
+                if close is not None:
+                    await close()
+
+        details = "; ".join(candidate_errors)
+        if saw_mismatch:
+            raise RescanError(
+                "fresh BLE discovery resolved a different PAPAGZ DevID; "
+                f"expected {expected.dev_id}"
+                + (f" ({details})" if details else "")
+            )
+        if saw_candidate:
+            raise RescanError(
+                "no discovered PAPAGZ route supplied a complete B1 DevID and A1 "
+                "confirmed-state snapshot"
+                + (f" ({details})" if details else "")
+            )
+        raise RescanError(
+            "no fresh connectable PAPAGZ advertisements were found during the rescan"
+        )
 
     async def _async_update_data(self) -> AirConditionerSnapshot:
         """Read a fresh identity/capability/state snapshot from this unit."""

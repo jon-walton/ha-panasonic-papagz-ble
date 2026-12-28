@@ -33,10 +33,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             DEFAULT_BEEP_ON_COMMAND,
         ),
         expected_identity=_identity_from_entry(entry),
+        config_entry=entry,
     )
 
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
-    await hass.config_entries.async_forward_entry_setups(entry, (Platform.CLIMATE,))
+    await hass.config_entries.async_forward_entry_setups(
+        entry, (Platform.CLIMATE, Platform.BUTTON)
+    )
     request_refresh = getattr(
         coordinator, "async_request_refresh", coordinator.async_refresh
     )
@@ -69,7 +72,9 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     from homeassistant.const import Platform
 
-    unloaded = await hass.config_entries.async_unload_platforms(entry, (Platform.CLIMATE,))
+    unloaded = await hass.config_entries.async_unload_platforms(
+        entry, (Platform.CLIMATE, Platform.BUTTON)
+    )
     if unloaded:
         hass.data[DOMAIN].pop(entry.entry_id, None)
     return unloaded
