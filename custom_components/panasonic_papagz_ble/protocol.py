@@ -5,7 +5,7 @@ This module deliberately has no Home Assistant or Bluetooth-library imports.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 import json
 import re
@@ -47,6 +47,15 @@ class FanMode(StrEnum):
     VOLUME_2_1 = MEDIUM
     VOLUME_3 = HIGH
     VOLUME_4 = TURBO
+
+
+class PresetMode(StrEnum):
+    """Stable public PAPAGZ comfort presets."""
+
+    NONE = "none"
+    BOOST = "boost"
+    SLEEP = "sleep"
+    MOIST_COOL = "moist_cool"
 
 
 class VanePosition(StrEnum):
@@ -95,6 +104,8 @@ class CommandIntent:
     fan: FanMode | None = None
     vertical_vane: VanePosition | None = None
     horizontal_vane: VanePosition | None = None
+    preset: PresetMode | None = None
+    illumination: bool | None = None
 
     def merged(
         self,
@@ -105,6 +116,8 @@ class CommandIntent:
         fan: FanMode | None = None,
         vertical_vane: VanePosition | None = None,
         horizontal_vane: VanePosition | None = None,
+        preset: PresetMode | None = None,
+        illumination: bool | None = None,
     ) -> CommandIntent:
         """Apply later intent, allowing off to supersede active fields."""
 
@@ -113,9 +126,21 @@ class CommandIntent:
                 power=False,
                 vertical_vane=vertical_vane or self.vertical_vane,
                 horizontal_vane=horizontal_vane or self.horizontal_vane,
+                preset=(
+                    PresetMode.NONE
+                    if preset == PresetMode.NONE
+                    or self.preset == PresetMode.NONE
+                    else None
+                ),
+                illumination=(
+                    illumination if illumination is not None else self.illumination
+                ),
             )
         active_fields = (
-            mode is not None or target_temperature is not None or fan is not None
+            mode is not None
+            or target_temperature is not None
+            or fan is not None
+            or preset not in (None, PresetMode.NONE)
         )
         return CommandIntent(
             power=True if active_fields else self.power if power is None else power,
@@ -135,6 +160,10 @@ class CommandIntent:
                 horizontal_vane
                 if horizontal_vane is not None
                 else self.horizontal_vane
+            ),
+            preset=preset if preset is not None else self.preset,
+            illumination=(
+                illumination if illumination is not None else self.illumination
             ),
         )
 
@@ -156,6 +185,11 @@ class CommandIntent:
             and (
                 self.horizontal_vane is None
                 or state.horizontal_vane == self.horizontal_vane
+            )
+            and (self.preset is None or state.preset_mode == self.preset)
+            and (
+                self.illumination is None
+                or state.illumination == self.illumination
             )
         )
 
@@ -228,6 +262,19 @@ class Capabilities:
             )
         return modes + (VanePosition.STOP,)
 
+    @property
+    def preset_modes(self) -> tuple[PresetMode, ...]:
+        """Return public comfort presets supplied by the capability set."""
+
+        modes = [PresetMode.NONE]
+        if self.supports_powerful:
+            modes.append(PresetMode.BOOST)
+        if self.supports_sleep:
+            modes.append(PresetMode.SLEEP)
+        if self.supports_moist_cool:
+            modes.append(PresetMode.MOIST_COOL)
+        return tuple(modes)
+
     def decode_temperature(self, raw: int | float) -> float:
         """Scale a raw WARN_SET value using the declared temperature step."""
 
@@ -244,12 +291,46 @@ class ConfirmedState:
     fan: FanMode
     vertical_vane: VanePosition
     horizontal_vane: VanePosition
+    boost: bool | None
+    sleep: bool | None
+    moist_cool: bool | None
+    illumination: bool | None
     fault_active: bool | None
     error_code: str | None
     run_forbidden: int | None
     humidity: int | None
     properties: dict[int, bytes]
     unknown_properties: dict[int, bytes]
+
+    @property
+    def preset_mode(self) -> PresetMode:
+        """Return one deterministic public preset for potentially conflicting bits."""
+
+        if self.sleep:
+            return PresetMode.SLEEP
+        if self.moist_cool:
+            return PresetMode.MOIST_COOL
+        if self.boost:
+            return PresetMode.BOOST
+        return PresetMode.NONE
+
+    def with_retained_preset_bits(
+        self, previous: ConfirmedState | None
+    ) -> ConfirmedState:
+        """Retain omitted preset bits without synthesizing raw EPC properties."""
+
+        if previous is None:
+            return self
+        return replace(
+            self,
+            boost=previous.boost if 0x6F01 not in self.properties else self.boost,
+            sleep=previous.sleep if 0x6D01 not in self.properties else self.sleep,
+            moist_cool=(
+                previous.moist_cool
+                if 0x6E01 not in self.properties
+                else self.moist_cool
+            ),
+        )
 
 
 _DEVID_PATTERN = re.compile(
@@ -486,6 +567,36 @@ def _decode_diagnostics(properties: dict[int, bytes]) -> tuple[bool | None, str 
     return fault_active, error_code, error_value[9]
 
 
+def _decode_preset_bit(properties: dict[int, bytes], epc: int) -> bool | None:
+    value = properties.get(epc)
+    if value is None:
+        return None
+    if len(value) != 1:
+        raise MalformedFrameError(
+            f"preset property 0x{epc:04X} must be 1 byte, got {len(value)}"
+        )
+    if value[0] not in (0, 1):
+        raise MalformedFrameError(
+            f"preset property 0x{epc:04X} has unsupported value 0x{value[0]:02X}"
+        )
+    return value[0] == 1
+
+
+def _decode_illumination(properties: dict[int, bytes]) -> bool | None:
+    value = properties.get(0xC101)
+    if value is None:
+        return None
+    if len(value) != 1:
+        raise MalformedFrameError(
+            f"illumination property 0xC101 must be 1 byte, got {len(value)}"
+        )
+    if value[0] == 0:
+        return False
+    if value[0] == 1:
+        return True
+    return None
+
+
 def _decode_humidity(properties: dict[int, bytes]) -> int | None:
     value = properties.get(0x7A01)
     if value is None:
@@ -528,6 +639,10 @@ def decode_confirmed_state(frame: bytes | bytearray | memoryview) -> ConfirmedSt
         horizontal_vane=_mapped_property(
             _HORIZONTAL_VANE, horizontal_raw, "horizontal-vane", 0x0D01
         ),
+        boost=_decode_preset_bit(properties, 0x6F01),
+        sleep=_decode_preset_bit(properties, 0x6D01),
+        moist_cool=_decode_preset_bit(properties, 0x6E01),
+        illumination=_decode_illumination(properties),
         fault_active=fault_active,
         error_code=error_code,
         run_forbidden=run_forbidden,
@@ -567,6 +682,7 @@ def _tlv(epc: int, value: bytes) -> bytes:
 def encode_command(
     intent: CommandIntent,
     *,
+    confirmed_mode: HvacMode | None = None,
     confirmed_target_temperature: int | float | None = None,
     beep: bool = False,
 ) -> bytes:
@@ -583,6 +699,13 @@ def encode_command(
             parsed_mode = HvacMode(intent.mode)
         except ValueError as exc:
             raise ProtocolError(f"unsupported HVAC mode: {intent.mode!r}") from exc
+
+    parsed_preset: PresetMode | None = None
+    if intent.preset is not None:
+        try:
+            parsed_preset = PresetMode(intent.preset)
+        except ValueError as exc:
+            raise ProtocolError(f"unsupported preset mode: {intent.preset!r}") from exc
 
     parsed_fan: FanMode | None = None
     if intent.fan is not None:
@@ -615,7 +738,24 @@ def encode_command(
                 f"unsupported horizontal swing mode: {intent.horizontal_vane!r}"
             )
 
+    preset_mode = parsed_mode
+    if parsed_preset == PresetMode.BOOST:
+        preset_mode = parsed_mode or confirmed_mode
+        if preset_mode not in (HvacMode.COOL, HvacMode.HEAT):
+            raise ProtocolError(
+                "boost requires confirmed active Cool or Heat mode"
+            )
+    elif parsed_preset == PresetMode.MOIST_COOL:
+        preset_mode = HvacMode.COOL
+
     encoded_temperature = intent.target_temperature
+    if parsed_preset in (PresetMode.BOOST, PresetMode.MOIST_COOL):
+        if encoded_temperature is None:
+            encoded_temperature = confirmed_target_temperature
+        if encoded_temperature is None:
+            raise ProtocolError(
+                "a comfort preset requires a confirmed target temperature"
+            )
     if (
         parsed_mode is not None
         and parsed_mode != HvacMode.FAN_ONLY
@@ -639,48 +779,123 @@ def encode_command(
         if temperature_raw < 16 or temperature_raw > 30:
             raise ProtocolError("target temperature must be in the range 16..30")
 
+    active_preset = parsed_preset not in (None, PresetMode.NONE)
     active_power_intent = (
         parsed_mode is not None
         or temperature_raw is not None
         or parsed_fan is not None
+        or active_preset
     )
     has_intent = (
         active_power_intent
         or parsed_vertical is not None
         or parsed_horizontal is not None
+        or parsed_preset is not None
     )
     power = intent.power
     if power is None and active_power_intent:
         power = True
     if power is None and not has_intent:
         raise ProtocolError(
-            "a command must contain power, mode, temperature, fan, or vane intent"
+            "a command must contain power, mode, temperature, fan, vane, or preset intent"
         )
     if power is False and active_power_intent:
         raise ProtocolError(
-            "power-off cannot be combined with mode, temperature, or fan intent"
+            "power-off cannot be combined with active mode, temperature, fan, or preset intent"
         )
 
-    # Keep the vendor compound ordering. WARN_SET and airflow properties precede
-    # RUN_MODE, while mode changes additionally clear standalone nanoe mode.
     properties: list[bytes] = []
-    if temperature_raw is not None:
-        properties.append(_tlv(0xB300, bytes((temperature_raw,))))
-    if parsed_fan is not None:
-        properties.append(_tlv(0xA000, bytes((_FAN_MODE_BYTES[parsed_fan],))))
-    if parsed_vertical is not None:
-        properties.append(
-            _tlv(0xF401, bytes((_VERTICAL_VANE_BYTES[parsed_vertical],)))
+    if parsed_preset == PresetMode.BOOST:
+        assert preset_mode is not None and temperature_raw is not None
+        properties.extend(
+            (
+                _tlv(0xB000, bytes((_HVAC_MODE_BYTES[preset_mode],))),
+                _tlv(0xB300, bytes((temperature_raw,))),
+                _tlv(0x6C01, b"\x01" if preset_mode == HvacMode.HEAT else b"\x00"),
+                _tlv(0xC401, b"\x00"),
+                _tlv(0x6F01, b"\x01"),
+                _tlv(0x6E01, b"\x00"),
+                _tlv(0x6D01, b"\x00"),
+                _tlv(0x8000, b"\x30"),
+            )
         )
-    if parsed_horizontal is not None:
-        properties.append(
-            _tlv(0x0D01, bytes((_HORIZONTAL_VANE_BYTES[parsed_horizontal],)))
+    elif parsed_preset == PresetMode.MOIST_COOL:
+        assert temperature_raw is not None
+        properties.extend(
+            (
+                _tlv(0x8000, b"\x30"),
+                _tlv(0xB000, bytes((_HVAC_MODE_BYTES[HvacMode.COOL],))),
+                _tlv(0x6E01, b"\x01"),
+                _tlv(0x6F01, b"\x00"),
+                _tlv(0x6D01, b"\x00"),
+                _tlv(0xC401, b"\x00"),
+                _tlv(0xB300, bytes((temperature_raw,))),
+                _tlv(0x6C01, b"\x00"),
+            )
         )
-    if power is not None:
-        properties.append(_tlv(0x8000, bytes((0x30 if power else 0x31,))))
-    if parsed_mode is not None:
-        properties.append(_tlv(0xB000, bytes((_HVAC_MODE_BYTES[parsed_mode],))))
-        properties.append(_tlv(0xC401, b"\x00"))
+    elif parsed_preset == PresetMode.SLEEP:
+        properties.extend(
+            (
+                _tlv(0x6D01, b"\x01"),
+                _tlv(0x6F01, b"\x00"),
+                _tlv(0x6E01, b"\x00"),
+                _tlv(
+                    0xA000,
+                    bytes((_FAN_MODE_BYTES[parsed_fan or FanMode.QUIET],)),
+                ),
+                _tlv(0x8000, b"\x30"),
+                _tlv(0xC101, b"\x01"),
+            )
+        )
+    elif parsed_preset == PresetMode.NONE:
+        properties.extend(
+            (_tlv(0x6F01, b"\x00"), _tlv(0x6E01, b"\x00"), _tlv(0x6D01, b"\x00"))
+        )
+        if temperature_raw is not None:
+            properties.append(_tlv(0xB300, bytes((temperature_raw,))))
+        if parsed_fan is not None:
+            properties.append(_tlv(0xA000, bytes((_FAN_MODE_BYTES[parsed_fan],))))
+        if parsed_vertical is not None:
+            properties.append(
+                _tlv(0xF401, bytes((_VERTICAL_VANE_BYTES[parsed_vertical],)))
+            )
+        if parsed_horizontal is not None:
+            properties.append(
+                _tlv(0x0D01, bytes((_HORIZONTAL_VANE_BYTES[parsed_horizontal],)))
+            )
+        if power is not None:
+            properties.append(_tlv(0x8000, bytes((0x30 if power else 0x31,))))
+        if parsed_mode is not None:
+            properties.append(_tlv(0xB000, bytes((_HVAC_MODE_BYTES[parsed_mode],))))
+            properties.append(_tlv(0xC401, b"\x00"))
+    elif parsed_preset is None:
+        if temperature_raw is not None:
+            properties.append(_tlv(0xB300, bytes((temperature_raw,))))
+        if parsed_fan is not None:
+            properties.append(_tlv(0xA000, bytes((_FAN_MODE_BYTES[parsed_fan],))))
+        if parsed_vertical is not None:
+            properties.append(
+                _tlv(0xF401, bytes((_VERTICAL_VANE_BYTES[parsed_vertical],)))
+            )
+        if parsed_horizontal is not None:
+            properties.append(
+                _tlv(0x0D01, bytes((_HORIZONTAL_VANE_BYTES[parsed_horizontal],)))
+            )
+        if power is not None:
+            properties.append(_tlv(0x8000, bytes((0x30 if power else 0x31,))))
+        if parsed_mode is not None:
+            properties.append(_tlv(0xB000, bytes((_HVAC_MODE_BYTES[parsed_mode],))))
+            properties.append(_tlv(0xC401, b"\x00"))
+
+    if parsed_preset not in (None, PresetMode.NONE):
+        if parsed_vertical is not None:
+            properties.append(
+                _tlv(0xF401, bytes((_VERTICAL_VANE_BYTES[parsed_vertical],)))
+            )
+        if parsed_horizontal is not None:
+            properties.append(
+                _tlv(0x0D01, bytes((_HORIZONTAL_VANE_BYTES[parsed_horizontal],)))
+            )
     if beep:
         properties.append(_tlv(0xD000, bytes((0x41,))))
     if not properties:

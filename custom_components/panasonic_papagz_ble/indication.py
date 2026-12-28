@@ -27,6 +27,7 @@ class PapagzIndicationCollection:
     ) -> None:
         self.require_identity = require_identity
         self.expected_state = expected_state
+        self._previous_state: ConfirmedState | None = None
         self.identity: Identity | None = None
         self.state: ConfirmedState | None = None
         self.protocol_error: ProtocolError | None = None
@@ -38,6 +39,7 @@ class PapagzIndicationCollection:
         """Reset collection for a later phase on the same subscription."""
 
         self.require_identity = require_identity
+        self._previous_state = self.state
         self.expected_state = expected_state
         self.identity = None
         self.state = None
@@ -54,7 +56,9 @@ class PapagzIndicationCollection:
             if raw[0] == 0xB1:
                 self.identity = decode_identity(raw)
             elif raw[0] == 0xA1:
-                candidate = decode_confirmed_state(raw)
+                candidate = decode_confirmed_state(raw).with_retained_preset_bits(
+                    self._previous_state
+                )
                 if self.expected_state is None or self.expected_state.matches(candidate):
                     self.state = candidate
         except ProtocolError as exc:

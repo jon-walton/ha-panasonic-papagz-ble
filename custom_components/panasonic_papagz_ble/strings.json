@@ -1,5 +1,19 @@
 {
   "entity": {
+    "climate": {
+      "papagz": {
+        "state_attributes": {
+          "preset_mode": {
+            "state": {
+              "none": "None",
+              "boost": "Powerful",
+              "sleep": "Sleep",
+              "moist_cool": "Comfort Cool"
+            }
+          }
+        }
+      }
+    },
     "button": {
       "rescan": {
         "name": "Rescan BLE route"

@@ -12,7 +12,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN
 from .coordinator import CommandValidationError, PAPAGZCoordinator
-from .protocol import CommandIntent, FanMode, HvacMode, VanePosition
+from .protocol import CommandIntent, FanMode, HvacMode, PresetMode, VanePosition
 
 _HA_HVAC_MODES = {
     HvacMode.AUTO: HVACMode.AUTO,
@@ -36,6 +36,7 @@ class PAPAGZClimate(CoordinatorEntity[PAPAGZCoordinator], ClimateEntity):
 
     _attr_has_entity_name = True
     _attr_name = None
+    _attr_translation_key = "papagz"
     _attr_supported_features = ClimateEntityFeature(
         ClimateEntityFeature.TARGET_TEMPERATURE
         | ClimateEntityFeature.TURN_ON
@@ -79,6 +80,8 @@ class PAPAGZClimate(CoordinatorEntity[PAPAGZCoordinator], ClimateEntity):
             features |= ClimateEntityFeature.SWING_MODE
             if self.coordinator.data.capabilities.horizontal_vane_modes:
                 features |= ClimateEntityFeature.SWING_HORIZONTAL_MODE
+            if len(self.coordinator.data.capabilities.preset_modes) > 1:
+                features |= ClimateEntityFeature.PRESET_MODE
         return features
 
     @property
@@ -182,6 +185,24 @@ class PAPAGZClimate(CoordinatorEntity[PAPAGZCoordinator], ClimateEntity):
         ]
 
     @property
+    def preset_mode(self) -> str | None:
+        """Return the latest confirmed comfort preset by stable priority."""
+
+        if self.coordinator.data is None:
+            return None
+        return self.coordinator.data.state.preset_mode.value
+
+    @property
+    def preset_modes(self) -> list[str]:
+        """Return capability-derived public preset choices."""
+
+        if self.coordinator.data is None:
+            return []
+        return [
+            mode.value for mode in self.coordinator.data.capabilities.preset_modes
+        ]
+
+    @property
     def native_target_temperature(self) -> float | None:
         """Return the latest confirmed whole-degree target."""
 
@@ -204,6 +225,7 @@ class PAPAGZClimate(CoordinatorEntity[PAPAGZCoordinator], ClimateEntity):
         fan: FanMode | None = None,
         vertical_vane: VanePosition | None = None,
         horizontal_vane: VanePosition | None = None,
+        preset: PresetMode | None = None,
     ) -> None:
         """Run one command transaction, surfacing transport failures to HA."""
 
@@ -216,6 +238,7 @@ class PAPAGZClimate(CoordinatorEntity[PAPAGZCoordinator], ClimateEntity):
                     fan=fan,
                     vertical_vane=vertical_vane,
                     horizontal_vane=horizontal_vane,
+                    preset=preset,
                 )
             )
         except CommandValidationError as exc:
@@ -280,6 +303,28 @@ class PAPAGZClimate(CoordinatorEntity[PAPAGZCoordinator], ClimateEntity):
                 f"unsupported horizontal swing mode: {swing_horizontal_mode!r}"
             )
         await self._async_write(horizontal_vane=VanePosition(swing_horizontal_mode))
+
+    async def async_set_preset_mode(self, preset_mode: str) -> None:
+        """Set a capability-backed comfort preset and wait for A1 readback."""
+
+        if preset_mode not in self.preset_modes:
+            raise ServiceValidationError(f"unsupported preset mode: {preset_mode!r}")
+        preset = PresetMode(preset_mode)
+        state = self.coordinator.data.state if self.coordinator.data else None
+        if preset == PresetMode.BOOST and (
+            state is None
+            or not state.power
+            or state.mode not in (HvacMode.COOL, HvacMode.HEAT)
+        ):
+            raise ServiceValidationError(
+                "boost requires the air conditioner to be confirmed active in "
+                "Cool or Heat mode"
+            )
+        if preset == PresetMode.SLEEP and (
+            state is None or state.mode == HvacMode.FAN_ONLY
+        ):
+            raise ServiceValidationError("sleep is not supported in fan-only operation")
+        await self._async_write(preset=preset)
 
     async def async_set_temperature(self, **kwargs: Any) -> None:
         """Set a whole-degree target, optionally with its HVAC mode."""

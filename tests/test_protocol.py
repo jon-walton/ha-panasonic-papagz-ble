@@ -3,6 +3,7 @@ import unittest
 from custom_components.panasonic_papagz_ble.protocol import (
     FanMode,
     CommandIntent,
+    PresetMode,
     HvacMode,
     MalformedFrameError,
     VanePosition,
@@ -125,6 +126,32 @@ class ConfirmedStateTests(unittest.TestCase):
         self.assertEqual(state.run_forbidden, 0)
         self.assertIsNone(state.humidity)
         self.assertNotIn(0x7A01, state.unknown_properties)
+
+    def test_presets_use_deterministic_priority_while_retaining_raw_conflicts(self) -> None:
+        frame = bytes.fromhex(
+            "a17715"
+            "8000013084000a2a00000b01000000000088000142a0000141b0000143"
+            "b30001130d0101431201030000006b0101006c0101016d0101016e010101"
+            "6f0101017f011443532d3234000053e42e0000000a000000000000c0010100"
+            "c1010100c4010100c80103000168c90103000168f201022000f4010141"
+        )
+
+        state = decode_confirmed_state(frame)
+
+        self.assertEqual(state.preset_mode, PresetMode.SLEEP)
+        self.assertTrue(state.sleep)
+        self.assertTrue(state.moist_cool)
+        self.assertTrue(state.boost)
+        self.assertEqual(state.properties[0x6D01], b"\x01")
+        self.assertEqual(state.properties[0x6E01], b"\x01")
+        self.assertEqual(state.properties[0x6F01], b"\x01")
+
+        moist = frame.replace(bytes.fromhex("6d010101"), bytes.fromhex("6d010100"))
+        self.assertEqual(
+            decode_confirmed_state(moist).preset_mode, PresetMode.MOIST_COOL
+        )
+        boost = moist.replace(bytes.fromhex("6e010101"), bytes.fromhex("6e010100"))
+        self.assertEqual(decode_confirmed_state(boost).preset_mode, PresetMode.BOOST)
 
     def test_normalizes_intermediate_long_scale_fan_values(self) -> None:
         frame = bytes.fromhex(
