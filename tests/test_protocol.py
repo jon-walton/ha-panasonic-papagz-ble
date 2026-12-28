@@ -253,23 +253,54 @@ class ConfirmedStateTests(unittest.TestCase):
 
 class CommandEncodingTests(unittest.TestCase):
     def test_encodes_exact_compound_heat_temperature_frame_with_beep(self) -> None:
-        frame = encode_command(
-            CommandIntent(power=True, mode=HvacMode.HEAT, target_temperature=21),
-            beep=True,
-        )
+        for confirmed_aux, raw in ((False, "00"), (True, "01")):
+            with self.subTest(confirmed_aux=confirmed_aux):
+                frame = encode_command(
+                    CommandIntent(
+                        power=True,
+                        mode=HvacMode.HEAT,
+                        target_temperature=21,
+                    ),
+                    confirmed_aux_heat=confirmed_aux,
+                    beep=True,
+                )
 
-        self.assertEqual(
-            frame.hex(),
-            "a01405b300011580000130b0000143c4010100d0000141",
-        )
+                self.assertEqual(
+                    frame.hex(),
+                    f"a01806b300011580000130b00001436c0101{raw}c4010100d0000141",
+                )
 
     def test_encodes_exact_silent_compound_heat_temperature_frame(self) -> None:
-        frame = encode_command(
-            CommandIntent(power=True, mode=HvacMode.HEAT, target_temperature=21),
-            beep=False,
-        )
+        for confirmed_aux, raw in ((False, "00"), (True, "01")):
+            with self.subTest(confirmed_aux=confirmed_aux):
+                frame = encode_command(
+                    CommandIntent(
+                        power=True,
+                        mode=HvacMode.HEAT,
+                        target_temperature=21,
+                    ),
+                    confirmed_aux_heat=confirmed_aux,
+                    beep=False,
+                )
 
-        self.assertEqual(frame.hex(), "a01004b300011580000130b0000143c4010100")
+                self.assertEqual(
+                    frame.hex(),
+                    f"a01405b300011580000130b00001436c0101{raw}c4010100",
+                )
+
+    def test_encodes_fan_with_confirmed_nanoex_state(self) -> None:
+        for confirmed_nanoe, nanoe_raw in ((False, "0000"), (True, "2000")):
+            with self.subTest(confirmed_nanoe=confirmed_nanoe):
+                frame = encode_command(
+                    CommandIntent(mode=HvacMode.FAN_ONLY),
+                    confirmed_nanoe=confirmed_nanoe,
+                    beep=False,
+                )
+
+                self.assertEqual(
+                    frame.hex(),
+                    f"a0110480000130b0000145f20102{nanoe_raw}c4010100",
+                )
 
     def test_encodes_exact_power_frames_with_beep(self) -> None:
         self.assertEqual(encode_command(CommandIntent(power=True), beep=True).hex(), "a0080280000130d0000141")

@@ -228,6 +228,7 @@ class PapagzClient:
                         raise MissingStateError(
                             "no initial A1 confirmed-state indication was received"
                         )
+                    pre_write_state = collection.state
                     collection.expect(expected)
                     awaiting_confirmation = True
                 except asyncio.CancelledError:
@@ -281,6 +282,16 @@ class PapagzClient:
                 try:
                     await collection.wait(self._indication_timeout)
                 except TimeoutError:
+                    if (
+                        expected.matches(pre_write_state)
+                        and not collection.saw_unmatched_state
+                    ):
+                        _LOGGER.info(
+                            "PAPAGZ %s accepted an idempotent command without a "
+                            "new A1; reusing the immediately preceding full state",
+                            self.address,
+                        )
+                        return pre_write_state
                     _LOGGER.warning(
                         "PAPAGZ confirmation timeout for %s; write remains unconfirmed",
                         self.address,

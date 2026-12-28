@@ -31,6 +31,7 @@ class PapagzIndicationCollection:
         self._previous_state: ConfirmedState | None = None
         self.identity: Identity | None = None
         self.state: ConfirmedState | None = None
+        self.saw_unmatched_state = False
         self.protocol_error: ProtocolError | None = None
         self.complete = asyncio.Event()
 
@@ -44,6 +45,7 @@ class PapagzIndicationCollection:
         self.expected_state = expected_state
         self.identity = None
         self.state = None
+        self.saw_unmatched_state = False
         self.protocol_error = None
         self.complete = asyncio.Event()
 
@@ -62,6 +64,8 @@ class PapagzIndicationCollection:
                 )
                 if self.expected_state is None or self.expected_state.matches(candidate):
                     self.state = candidate
+                else:
+                    self.saw_unmatched_state = True
         except IncompleteStateError:
             return
         except ProtocolError as exc:

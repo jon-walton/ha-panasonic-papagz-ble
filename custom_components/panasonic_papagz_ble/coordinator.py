@@ -11,7 +11,12 @@ from typing import Any, Callable
 
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .client import AirConditionerSnapshot, PapagzClient, PapagzClientError
+from .client import (
+    AirConditionerSnapshot,
+    PapagzClient,
+    PapagzClientError,
+    UnconfirmedWriteError,
+)
 from .config_entry import snapshot_entry_data
 from .const import DEFAULT_BEEP_ON_COMMAND, DOMAIN
 from .discovery import async_discover_papagz
@@ -302,23 +307,6 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
                         confirmed_snapshot.capabilities.supports_nanoe
                     ):
                         raise CommandValidationError("nanoeX is not supported")
-                    if (
-                        patch.nanoe
-                        and not confirmed_snapshot.state.alone_nanoe
-                        and (
-                            patch.mode == HvacMode.FAN_ONLY
-                            or (
-                                confirmed_snapshot.state.power
-                                and patch.mode is None
-                                and confirmed_snapshot.state.mode
-                                == HvacMode.FAN_ONLY
-                            )
-                        )
-                    ):
-                        raise CommandValidationError(
-                            "nanoeX activation is not supported in ordinary "
-                            "fan-only operation"
-                        )
                     if patch.illumination is not None and not (
                         confirmed_snapshot.capabilities.supports_illumination
                     ):
@@ -397,9 +385,11 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
                             confirmed_target_temperature=(
                                 confirmed_snapshot.state.target_temperature
                             ),
+                            confirmed_nanoe=confirmed_snapshot.state.nanoe,
                             confirmed_alone_nanoe=(
                                 confirmed_snapshot.state.alone_nanoe
                             ),
+                            confirmed_aux_heat=confirmed_snapshot.state.aux_heat,
                             beep=(
                                 self._beep_on_command()
                                 if callable(self._beep_on_command)
@@ -427,8 +417,8 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
                         if patch.mode is not None or patch.preset is not None
                         else None
                     )
-                    if patch.mode == HvacMode.FAN_ONLY:
-                        expected_nanoe = False
+                    if patch.mode == HvacMode.FAN_ONLY and expected_nanoe is None:
+                        expected_nanoe = confirmed_snapshot.state.nanoe
                     expected_power = patch.power
                     if patch.nanoe is not None:
                         standalone = bool(confirmed_snapshot.state.alone_nanoe)
@@ -529,10 +519,11 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
                             expected=expected_intent,
                         )
                     except Exception as exc:
-                        self._record_transaction_failure()
                         write_attempted = bool(
                             isinstance(exc, PapagzClientError) and exc.write_attempted
                         )
+                        if not isinstance(exc, UnconfirmedWriteError):
+                            self._record_transaction_failure()
                         self._record_command_confirmation(
                             (
                                 CommandConfirmationStatus.UNCONFIRMED

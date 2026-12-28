@@ -1,3 +1,4 @@
+import asyncio
 import unittest
 
 from custom_components.panasonic_papagz_ble.client import (
@@ -67,12 +68,14 @@ class CommandGattTransport(FakeGattTransport):
             (confirmation,) if isinstance(confirmation, bytes) else confirmation
         )
         self.writes: list[bytes] = []
+        self.write_times: list[float] = []
 
     async def read_gatt_char(self, uuid: str) -> bytes:
         return await super().read_gatt_char(uuid)
 
     async def write_gatt_char(self, uuid: str, data: bytes, *, response=None) -> None:
         self.writes.append(bytes(data))
+        self.write_times.append(asyncio.get_running_loop().time())
         assert self.callback is not None
         for confirmation in self.confirmations:
             self.callback(None, bytearray(confirmation))
@@ -206,6 +209,79 @@ class PapagzClientTests(unittest.IsolatedAsyncioTestCase):
                         expected=CommandIntent(power=True),
                     )
                 self.assertEqual(transport.writes, [])
+
+    async def test_idempotent_command_accepts_pre_write_matching_full_state(self) -> None:
+        transport = CommandGattTransport(initial_state=A1, confirmation=())
+        client = PapagzClient(
+            address="route-address",
+            ble_device=object(),
+            connector=lambda *_args, **_kwargs: _resolved(transport),
+            indication_timeout=0.05,
+        )
+        expected = CommandIntent(
+            power=True,
+            mode=HvacMode.HEAT,
+            nanoe=True,
+            alone_nanoe=False,
+        )
+
+        command = asyncio.create_task(
+            client.async_write_command(
+                bytes.fromhex("a0110480000130b0000143f201022000c4010100"),
+                expected=expected,
+            )
+        )
+        while not transport.writes:
+            await asyncio.sleep(0)
+        await asyncio.sleep(0.02)
+        self.assertFalse(
+            command.done(),
+            "matching pre-write A1 must not bypass the confirmation window",
+        )
+
+        state = await command
+
+        elapsed_after_write = (
+            asyncio.get_running_loop().time() - transport.write_times[0]
+        )
+        self.assertGreaterEqual(
+            elapsed_after_write,
+            0.045,
+            "idempotent fallback must wait for the full indication timeout",
+        )
+        self.assertTrue(state.power)
+        self.assertEqual(state.mode, HvacMode.HEAT)
+        self.assertTrue(state.nanoe)
+        self.assertFalse(state.alone_nanoe)
+        self.assertEqual(len(transport.writes), 1)
+
+    async def test_idempotent_command_rejects_post_write_mismatch_without_fallback(self) -> None:
+        mismatching = A1.replace(
+            bytes.fromhex("f201022000"), bytes.fromhex("f201020000")
+        )
+        transport = CommandGattTransport(
+            initial_state=A1, confirmation=mismatching
+        )
+        client = PapagzClient(
+            address="route-address",
+            ble_device=object(),
+            connector=lambda *_args, **_kwargs: _resolved(transport),
+            indication_timeout=0.01,
+        )
+
+        with self.assertRaises(UnconfirmedWriteError) as raised:
+            await client.async_write_command(
+                bytes.fromhex("a0110480000130b0000143f201022000c4010100"),
+                expected=CommandIntent(
+                    power=True,
+                    mode=HvacMode.HEAT,
+                    nanoe=True,
+                    alone_nanoe=False,
+                ),
+            )
+
+        self.assertTrue(raised.exception.write_attempted)
+        self.assertEqual(len(transport.writes), 1)
 
     async def test_command_confirmation_rejects_malformed_and_invalid_a1(self) -> None:
         invalid_required = without_epc(A1, 0x8000).replace(
