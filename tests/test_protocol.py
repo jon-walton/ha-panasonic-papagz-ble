@@ -46,6 +46,54 @@ class CapabilityTests(unittest.TestCase):
         self.assertTrue(capabilities.supports_sterilization)
         self.assertTrue(capabilities.supports_aux_heat)
         self.assertFalse(capabilities.supports_fresh_air)
+        self.assertEqual(
+            capabilities.fan_modes,
+            (
+                FanMode.AUTO,
+                FanMode.QUIET,
+                FanMode.LOW,
+                FanMode.MEDIUM,
+                FanMode.HIGH,
+                FanMode.TURBO,
+            ),
+        )
+        self.assertEqual(
+            capabilities.vertical_vane_modes,
+            (
+                VanePosition.AUTO,
+                VanePosition.SWING,
+                VanePosition.POS_1,
+                VanePosition.POS_2,
+                VanePosition.POS_3,
+                VanePosition.POS_4,
+                VanePosition.POS_5,
+                VanePosition.STOP,
+            ),
+        )
+        self.assertEqual(
+            capabilities.horizontal_vane_modes,
+            (
+                VanePosition.AUTO,
+                VanePosition.SWING,
+                VanePosition.CENTER,
+                VanePosition.FAR_LEFT,
+                VanePosition.MID_LEFT,
+                VanePosition.MID_RIGHT,
+                VanePosition.FAR_RIGHT,
+                VanePosition.WIDE,
+                VanePosition.STOP,
+            ),
+        )
+
+    def test_omits_capability_unsupported_fan_and_vane_choices(self) -> None:
+        short_fan = decode_capabilities("2,83,228,46,0,0")
+        no_horizontal = decode_capabilities("0,67,228,46,0,0")
+
+        self.assertEqual(
+            short_fan.fan_modes,
+            (FanMode.AUTO, FanMode.LOW, FanMode.MEDIUM, FanMode.HIGH),
+        )
+        self.assertEqual(no_horizontal.horizontal_vane_modes, ())
 
     def test_scales_raw_temperature_using_declared_circle_steps(self) -> None:
         capabilities = decode_capabilities("4,83,228,46,0,0")
@@ -77,6 +125,21 @@ class ConfirmedStateTests(unittest.TestCase):
         self.assertEqual(state.run_forbidden, 0)
         self.assertIsNone(state.humidity)
         self.assertNotIn(0x7A01, state.unknown_properties)
+
+    def test_normalizes_intermediate_long_scale_fan_values(self) -> None:
+        frame = bytes.fromhex(
+            "a17715"
+            "8000013084000a2a00000b01000000000088000142a0000141b0000143"
+            "b30001130d0101431201030000006b0101006c0101016d0101006e010100"
+            "6f0101007f011443532d3234000053e42e0000000a000000000000c0010100"
+            "c1010100c4010100c80103000168c90103000168f201022000f4010141"
+        )
+
+        low = frame.replace(bytes.fromhex("a0000141"), bytes.fromhex("a0000133"))
+        medium = frame.replace(bytes.fromhex("a0000141"), bytes.fromhex("a0000135"))
+
+        self.assertEqual(decode_confirmed_state(low).fan, FanMode.LOW)
+        self.assertEqual(decode_confirmed_state(medium).fan, FanMode.MEDIUM)
 
     def test_decodes_ascii_vendor_error_codes_without_hex_doubling(self) -> None:
         frame = bytes.fromhex(
@@ -150,6 +213,11 @@ class CommandEncodingTests(unittest.TestCase):
         )
 
         self.assertEqual(frame.hex(), "a01004b300011580000130b0000143c4010100")
+
+    def test_encodes_exact_fan_frame_with_beep(self) -> None:
+        frame = encode_command(CommandIntent(fan=FanMode.LOW), beep=True)
+
+        self.assertEqual(frame.hex(), "a00c03a000013280000130d0000141")
 
     def test_encodes_exact_power_frames_with_beep(self) -> None:
         self.assertEqual(encode_command(CommandIntent(power=True), beep=True).hex(), "a0080280000130d0000141")

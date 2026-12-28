@@ -31,16 +31,22 @@ class HvacMode(StrEnum):
 
 
 class FanMode(StrEnum):
-    """Confirmed fan output."""
+    """Stable public fan output, normalized from protocol-specific steps."""
 
     AUTO = "auto"
     QUIET = "quiet"
-    VOLUME_1 = "vol_1"
-    VOLUME_1_1 = "vol_1_1"
-    VOLUME_2 = "vol_2"
-    VOLUME_2_1 = "vol_2_1"
-    VOLUME_3 = "vol_3"
-    VOLUME_4 = "vol_4"
+    LOW = "low"
+    MEDIUM = "medium"
+    HIGH = "high"
+    TURBO = "turbo"
+
+    # Backward-compatible protocol-era aliases. New code uses the public names.
+    VOLUME_1 = LOW
+    VOLUME_1_1 = LOW
+    VOLUME_2 = MEDIUM
+    VOLUME_2_1 = MEDIUM
+    VOLUME_3 = HIGH
+    VOLUME_4 = TURBO
 
 
 class VanePosition(StrEnum):
@@ -86,6 +92,9 @@ class CommandIntent:
     power: bool | None = None
     mode: HvacMode | None = None
     target_temperature: int | float | None = None
+    fan: FanMode | None = None
+    vertical_vane: VanePosition | None = None
+    horizontal_vane: VanePosition | None = None
 
     def merged(
         self,
@@ -93,22 +102,39 @@ class CommandIntent:
         power: bool | None = None,
         mode: HvacMode | None = None,
         target_temperature: int | float | None = None,
+        fan: FanMode | None = None,
+        vertical_vane: VanePosition | None = None,
+        horizontal_vane: VanePosition | None = None,
     ) -> CommandIntent:
         """Apply later intent, allowing off to supersede active fields."""
 
         if power is False:
-            return CommandIntent(power=False)
+            return CommandIntent(
+                power=False,
+                vertical_vane=vertical_vane or self.vertical_vane,
+                horizontal_vane=horizontal_vane or self.horizontal_vane,
+            )
+        active_fields = (
+            mode is not None or target_temperature is not None or fan is not None
+        )
         return CommandIntent(
-            power=(
-                True
-                if mode is not None or target_temperature is not None
-                else self.power if power is None else power
-            ),
+            power=True if active_fields else self.power if power is None else power,
             mode=mode if mode is not None else self.mode,
             target_temperature=(
                 target_temperature
                 if target_temperature is not None
                 else self.target_temperature
+            ),
+            fan=fan if fan is not None else self.fan,
+            vertical_vane=(
+                vertical_vane
+                if vertical_vane is not None
+                else self.vertical_vane
+            ),
+            horizontal_vane=(
+                horizontal_vane
+                if horizontal_vane is not None
+                else self.horizontal_vane
             ),
         )
 
@@ -121,6 +147,15 @@ class CommandIntent:
             and (
                 self.target_temperature is None
                 or state.target_temperature == float(self.target_temperature)
+            )
+            and (self.fan is None or state.fan == self.fan)
+            and (
+                self.vertical_vane is None
+                or state.vertical_vane == self.vertical_vane
+            )
+            and (
+                self.horizontal_vane is None
+                or state.horizontal_vane == self.horizontal_vane
             )
         )
 
@@ -143,6 +178,55 @@ class Capabilities:
     supports_illumination: bool
     supports_sterilization: bool
     supports_aux_heat: bool
+
+    @property
+    def fan_modes(self) -> tuple[FanMode, ...]:
+        """Return public fan choices supported by the declared scale."""
+
+        if self.long_fan_scale:
+            return (
+                FanMode.AUTO,
+                FanMode.QUIET,
+                FanMode.LOW,
+                FanMode.MEDIUM,
+                FanMode.HIGH,
+                FanMode.TURBO,
+            )
+        return (FanMode.AUTO, FanMode.LOW, FanMode.MEDIUM, FanMode.HIGH)
+
+    @property
+    def vertical_vane_modes(self) -> tuple[VanePosition, ...]:
+        """Return vertical vane choices supported by the capability set."""
+
+        modes = (VanePosition.AUTO, VanePosition.SWING)
+        if self.has_vertical_vane_positions:
+            modes += (
+                VanePosition.POS_1,
+                VanePosition.POS_2,
+                VanePosition.POS_3,
+                VanePosition.POS_4,
+                VanePosition.POS_5,
+            )
+        return modes + (VanePosition.STOP,)
+
+    @property
+    def horizontal_vane_modes(self) -> tuple[VanePosition, ...]:
+        """Return horizontal vane choices, or none if the dimension is absent."""
+
+        horizontal_bits = _binary_octet(self.values[1])[2:4]
+        if horizontal_bits == "00":
+            return ()
+        modes = (VanePosition.AUTO, VanePosition.SWING)
+        if self.has_horizontal_vane_positions:
+            modes += (
+                VanePosition.CENTER,
+                VanePosition.FAR_LEFT,
+                VanePosition.MID_LEFT,
+                VanePosition.MID_RIGHT,
+                VanePosition.FAR_RIGHT,
+                VanePosition.WIDE,
+            )
+        return modes + (VanePosition.STOP,)
 
     def decode_temperature(self, raw: int | float) -> float:
         """Scale a raw WARN_SET value using the declared temperature step."""
@@ -247,12 +331,12 @@ _HVAC_MODES = {
 _FAN_MODES = {
     0x41: FanMode.AUTO,
     0x31: FanMode.QUIET,
-    0x32: FanMode.VOLUME_1,
-    0x33: FanMode.VOLUME_1_1,
-    0x34: FanMode.VOLUME_2,
-    0x35: FanMode.VOLUME_2_1,
-    0x36: FanMode.VOLUME_3,
-    0x37: FanMode.VOLUME_4,
+    0x32: FanMode.LOW,
+    0x33: FanMode.LOW,
+    0x34: FanMode.MEDIUM,
+    0x35: FanMode.MEDIUM,
+    0x36: FanMode.HIGH,
+    0x37: FanMode.TURBO,
 }
 _VERTICAL_VANE = {
     0x40: VanePosition.STOP,
@@ -462,6 +546,16 @@ _HVAC_MODE_BYTES = {
     HvacMode.DRY: 0x44,
     HvacMode.FAN_ONLY: 0x45,
 }
+_FAN_MODE_BYTES = {
+    FanMode.AUTO: 0x41,
+    FanMode.QUIET: 0x31,
+    FanMode.LOW: 0x32,
+    FanMode.MEDIUM: 0x34,
+    FanMode.HIGH: 0x36,
+    FanMode.TURBO: 0x37,
+}
+_VERTICAL_VANE_BYTES = {value: key for key, value in _VERTICAL_VANE.items()}
+_HORIZONTAL_VANE_BYTES = {value: key for key, value in _HORIZONTAL_VANE.items()}
 
 
 def _tlv(epc: int, value: bytes) -> bytes:
@@ -478,8 +572,9 @@ def encode_command(
 ) -> bytes:
     """Encode one cohesive intent as a complete ``0xA0`` command frame.
 
-    Mode or temperature intent implicitly includes power-on, matching the verified
-    compound command pattern. This function is pure wire encoding; no I/O is done.
+    Mode, temperature, or fan intent implicitly includes power-on, matching the
+    verified compound command pattern. Vane intent preserves power unless another
+    field explicitly changes it. This function is pure wire encoding; no I/O is done.
     """
 
     parsed_mode: HvacMode | None = None
@@ -488,6 +583,37 @@ def encode_command(
             parsed_mode = HvacMode(intent.mode)
         except ValueError as exc:
             raise ProtocolError(f"unsupported HVAC mode: {intent.mode!r}") from exc
+
+    parsed_fan: FanMode | None = None
+    if intent.fan is not None:
+        try:
+            parsed_fan = FanMode(intent.fan)
+        except ValueError as exc:
+            raise ProtocolError(f"unsupported fan mode: {intent.fan!r}") from exc
+    parsed_vertical: VanePosition | None = None
+    if intent.vertical_vane is not None:
+        try:
+            parsed_vertical = VanePosition(intent.vertical_vane)
+        except ValueError as exc:
+            raise ProtocolError(
+                f"unsupported vertical swing mode: {intent.vertical_vane!r}"
+            ) from exc
+        if parsed_vertical not in _VERTICAL_VANE_BYTES:
+            raise ProtocolError(
+                f"unsupported vertical swing mode: {intent.vertical_vane!r}"
+            )
+    parsed_horizontal: VanePosition | None = None
+    if intent.horizontal_vane is not None:
+        try:
+            parsed_horizontal = VanePosition(intent.horizontal_vane)
+        except ValueError as exc:
+            raise ProtocolError(
+                f"unsupported horizontal swing mode: {intent.horizontal_vane!r}"
+            ) from exc
+        if parsed_horizontal not in _HORIZONTAL_VANE_BYTES:
+            raise ProtocolError(
+                f"unsupported horizontal swing mode: {intent.horizontal_vane!r}"
+            )
 
     encoded_temperature = intent.target_temperature
     if (
@@ -513,20 +639,43 @@ def encode_command(
         if temperature_raw < 16 or temperature_raw > 30:
             raise ProtocolError("target temperature must be in the range 16..30")
 
-    active_intent = parsed_mode is not None or temperature_raw is not None
+    active_power_intent = (
+        parsed_mode is not None
+        or temperature_raw is not None
+        or parsed_fan is not None
+    )
+    has_intent = (
+        active_power_intent
+        or parsed_vertical is not None
+        or parsed_horizontal is not None
+    )
     power = intent.power
-    if power is None:
-        if not active_intent:
-            raise ProtocolError("a command must contain power, mode, or temperature intent")
+    if power is None and active_power_intent:
         power = True
-    if power is False and active_intent:
-        raise ProtocolError("power-off cannot be combined with mode or temperature intent")
+    if power is None and not has_intent:
+        raise ProtocolError(
+            "a command must contain power, mode, temperature, fan, or vane intent"
+        )
+    if power is False and active_power_intent:
+        raise ProtocolError(
+            "power-off cannot be combined with mode, temperature, or fan intent"
+        )
 
-    # Keep the vendor compound ordering. WARN_SET precedes RUN_STATUS and
+    # Keep the vendor compound ordering. WARN_SET and airflow properties precede
     # RUN_MODE, while mode changes additionally clear standalone nanoe mode.
     properties: list[bytes] = []
     if temperature_raw is not None:
         properties.append(_tlv(0xB300, bytes((temperature_raw,))))
+    if parsed_fan is not None:
+        properties.append(_tlv(0xA000, bytes((_FAN_MODE_BYTES[parsed_fan],))))
+    if parsed_vertical is not None:
+        properties.append(
+            _tlv(0xF401, bytes((_VERTICAL_VANE_BYTES[parsed_vertical],)))
+        )
+    if parsed_horizontal is not None:
+        properties.append(
+            _tlv(0x0D01, bytes((_HORIZONTAL_VANE_BYTES[parsed_horizontal],)))
+        )
     if power is not None:
         properties.append(_tlv(0x8000, bytes((0x30 if power else 0x31,))))
     if parsed_mode is not None:
@@ -535,7 +684,9 @@ def encode_command(
     if beep:
         properties.append(_tlv(0xD000, bytes((0x41,))))
     if not properties:
-        raise ProtocolError("a command must contain power, mode, or temperature intent")
+        raise ProtocolError(
+            "a command must contain power, mode, temperature, fan, or vane intent"
+        )
 
     payload = b"".join(properties)
     if len(payload) > 0xFF:

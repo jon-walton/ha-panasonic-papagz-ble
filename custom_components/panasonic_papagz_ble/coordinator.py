@@ -203,6 +203,9 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
                 power=intent.power,
                 mode=intent.mode,
                 target_temperature=intent.target_temperature,
+                fan=intent.fan,
+                vertical_vane=intent.vertical_vane,
+                horizontal_vane=intent.horizontal_vane,
             )
             self._pending_command_waiters.append(waiter)
             if self._command_flush_task is None:
@@ -266,13 +269,22 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
                         if patch.target_temperature is not None
                         else None
                     )
+                    expected_power = patch.power
+                    if expected_power is None and (
+                        patch.vertical_vane is not None
+                        or patch.horizontal_vane is not None
+                    ):
+                        expected_power = confirmed_snapshot.state.power
                     try:
                         state = await self.client.async_write_command(
                             frame,
                             expected=CommandIntent(
-                                power=patch.power,
+                                power=expected_power,
                                 mode=patch.mode,
                                 target_temperature=expected_temperature,
+                                fan=patch.fan,
+                                vertical_vane=patch.vertical_vane,
+                                horizontal_vane=patch.horizontal_vane,
                             ),
                         )
                     except Exception as exc:
@@ -287,9 +299,12 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
                         )
                         if write_attempted:
                             self._pending_confirmation = CommandIntent(
-                                power=patch.power,
+                                power=expected_power,
                                 mode=patch.mode,
                                 target_temperature=patch.target_temperature,
+                                fan=patch.fan,
+                                vertical_vane=patch.vertical_vane,
+                                horizontal_vane=patch.horizontal_vane,
                             )
                         raise
                     snapshot = replace(confirmed_snapshot, state=state)
