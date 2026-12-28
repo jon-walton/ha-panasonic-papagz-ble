@@ -1,0 +1,434 @@
+"""Pure PAPAGZ BLE frame decoding and encoding.
+
+This module deliberately has no Home Assistant or Bluetooth-library imports.
+"""
+
+from dataclasses import dataclass
+from enum import StrEnum
+import json
+import re
+from typing import Any
+
+
+class ProtocolError(ValueError):
+    """A deterministic PAPAGZ protocol validation failure."""
+
+
+class MalformedFrameError(ProtocolError):
+    """A frame cannot be decoded because its wire representation is invalid."""
+
+
+class HvacMode(StrEnum):
+    """Confirmed air-conditioner running mode."""
+
+    AUTO = "auto"
+    COOL = "cool"
+    HEAT = "heat"
+    DRY = "dry"
+    FAN_ONLY = "fan_only"
+
+
+class FanMode(StrEnum):
+    """Confirmed fan output."""
+
+    AUTO = "auto"
+    QUIET = "quiet"
+    VOLUME_1 = "vol_1"
+    VOLUME_1_1 = "vol_1_1"
+    VOLUME_2 = "vol_2"
+    VOLUME_2_1 = "vol_2_1"
+    VOLUME_3 = "vol_3"
+    VOLUME_4 = "vol_4"
+
+
+class VanePosition(StrEnum):
+    """Confirmed vertical or horizontal vane position."""
+
+    STOP = "stop"
+    AUTO = "auto"
+    SWING = "swing"
+    POS_1 = "pos_1"
+    POS_2 = "pos_2"
+    POS_3 = "pos_3"
+    POS_4 = "pos_4"
+    POS_5 = "pos_5"
+    CENTER = "center"
+    FAR_LEFT = "far_left"
+    MID_LEFT = "mid_left"
+    MID_RIGHT = "mid_right"
+    FAR_RIGHT = "far_right"
+    WIDE = "wide"
+
+
+@dataclass(frozen=True)
+class Identity:
+    """Stable identity contained in a 0xB1 indication."""
+
+    dev_id: str
+    mac: str
+    category: str
+    model: str
+
+
+@dataclass(frozen=True)
+class Capabilities:
+    """Decoded six-integer air-conditioner capability set."""
+
+    values: tuple[int, int, int, int, int, int]
+    temperature_step: float
+    long_fan_scale: bool
+    has_vertical_vane_positions: bool
+    has_horizontal_vane_positions: bool
+    supports_fresh_air: bool
+    supports_nanoe: bool
+    supports_moist_cool: bool
+    supports_powerful: bool
+    supports_sleep: bool
+    supports_self_clean: bool
+    supports_illumination: bool
+    supports_sterilization: bool
+    supports_aux_heat: bool
+
+
+@dataclass(frozen=True)
+class ConfirmedState:
+    """Known confirmed state plus lossless copies of all received properties."""
+
+    power: bool
+    mode: HvacMode
+    target_temperature: float
+    fan: FanMode
+    vertical_vane: VanePosition
+    horizontal_vane: VanePosition
+    fault_active: bool | None
+    error_code: str | None
+    run_forbidden: int | None
+    properties: dict[int, bytes]
+    unknown_properties: dict[int, bytes]
+
+
+_DEVID_PATTERN = re.compile(
+    r"^(?P<mac>[0-9A-F]{12})_(?P<category>[0-9A-F]{4})_(?P<model>.+)$"
+)
+
+
+def _require_header(frame: bytes, marker: int, kind: str) -> bytes:
+    if len(frame) < 3:
+        raise MalformedFrameError(f"{kind} frame is truncated: expected at least 3 bytes, got {len(frame)}")
+    if frame[0] != marker:
+        raise MalformedFrameError(
+            f"expected {kind} frame marker 0x{marker:02X}, got 0x{frame[0]:02X}"
+        )
+    payload_length = frame[1]
+    expected_length = payload_length + 3
+    if len(frame) != expected_length:
+        raise MalformedFrameError(
+            f"{kind} frame length mismatch: declared payload length {payload_length} "
+            f"requires {expected_length} total bytes, got {len(frame)}"
+        )
+    return frame[3:]
+
+
+def _binary_octet(value: int) -> str:
+    return f"{value:08b}"
+
+
+def decode_capabilities(payload: str | bytes | bytearray | memoryview) -> Capabilities:
+    """Decode the six unsigned decimal octets read from ``0xB008``."""
+
+    if isinstance(payload, str):
+        text = payload
+    else:
+        try:
+            text = bytes(payload).decode("ascii")
+        except UnicodeDecodeError as exc:
+            raise MalformedFrameError("capability payload is not ASCII") from exc
+    text = text.strip()
+    components = text.split(",")
+    if len(components) != 6:
+        raise MalformedFrameError(
+            f"capability payload must contain 6 comma-separated integers, got {len(components)}"
+        )
+    try:
+        values = tuple(int(component, 10) for component in components)
+    except ValueError as exc:
+        raise MalformedFrameError("capability payload values must be decimal integers") from exc
+    if any(value < 0 or value > 255 for value in values):
+        raise MalformedFrameError("capability payload values must be in the range 0..255")
+    binary_values = tuple(_binary_octet(value) for value in values)
+    b0, b1, b2, b3 = binary_values[:4]
+    typed_values = (values[0], values[1], values[2], values[3], values[4], values[5])
+    return Capabilities(
+        values=typed_values,
+        temperature_step=1.0 if b0[5] == "0" else 0.5,
+        long_fan_scale=b0[6] == "0",
+        has_vertical_vane_positions=b1[0:2] not in {"00", "10"},
+        has_horizontal_vane_positions=b1[2:4] not in {"00", "10"},
+        supports_fresh_air=b1[4:6] != "00",
+        supports_nanoe=b1[6] == "1",
+        supports_moist_cool=b1[7] == "1",
+        supports_powerful=b2[0] == "1" or b2[1] == "1",
+        supports_sleep=b2[2] == "1" or b2[3] == "1",
+        supports_self_clean=b2[5] == "1",
+        supports_illumination=b3[2] == "1",
+        supports_sterilization=b3[4] == "1",
+        supports_aux_heat=b3[5] == "1",
+    )
+
+
+_HVAC_MODES = {
+    0x41: HvacMode.AUTO,
+    0x42: HvacMode.COOL,
+    0x43: HvacMode.HEAT,
+    0x44: HvacMode.DRY,
+    0x45: HvacMode.FAN_ONLY,
+}
+_FAN_MODES = {
+    0x41: FanMode.AUTO,
+    0x31: FanMode.QUIET,
+    0x32: FanMode.VOLUME_1,
+    0x33: FanMode.VOLUME_1_1,
+    0x34: FanMode.VOLUME_2,
+    0x35: FanMode.VOLUME_2_1,
+    0x36: FanMode.VOLUME_3,
+    0x37: FanMode.VOLUME_4,
+}
+_VERTICAL_VANE = {
+    0x40: VanePosition.STOP,
+    0x47: VanePosition.SWING,
+    0x46: VanePosition.AUTO,
+    0x41: VanePosition.POS_1,
+    0x44: VanePosition.POS_2,
+    0x43: VanePosition.POS_3,
+    0x45: VanePosition.POS_4,
+    0x42: VanePosition.POS_5,
+}
+_HORIZONTAL_VANE = {
+    0x45: VanePosition.STOP,
+    0x44: VanePosition.SWING,
+    0x40: VanePosition.AUTO,
+    0x43: VanePosition.CENTER,
+    0x42: VanePosition.FAR_LEFT,
+    0x6C: VanePosition.MID_LEFT,
+    0x57: VanePosition.MID_RIGHT,
+    0x41: VanePosition.FAR_RIGHT,
+    0x61: VanePosition.WIDE,
+}
+_KNOWN_STATE_EPCS = {0x8000, 0xB000, 0xB300, 0xA000, 0xF401, 0x0D01, 0x8800, 0x8400}
+
+
+def _decode_tlvs(payload: bytes, declared_count: int) -> dict[int, bytes]:
+    properties: dict[int, bytes] = {}
+    offset = 0
+    decoded_count = 0
+    while offset < len(payload):
+        remaining = len(payload) - offset
+        if remaining < 3:
+            raise MalformedFrameError(
+                f"TLV at payload offset {offset} is truncated: need 3 header bytes, got {remaining}"
+            )
+        epc = int.from_bytes(payload[offset : offset + 2], "big")
+        value_length = payload[offset + 2]
+        value_start = offset + 3
+        value_end = value_start + value_length
+        if value_end > len(payload):
+            available = len(payload) - value_start
+            raise MalformedFrameError(
+                f"TLV 0x{epc:04X} at payload offset {offset} is truncated: "
+                f"declared value length {value_length}, got {available}"
+            )
+        properties[epc] = payload[value_start:value_end]
+        decoded_count += 1
+        offset = value_end
+    if decoded_count != declared_count:
+        raise MalformedFrameError(
+            f"property count mismatch: declared {declared_count}, decoded {decoded_count}"
+        )
+    return properties
+
+
+def _property_byte(properties: dict[int, bytes], epc: int, label: str) -> int:
+    value = properties.get(epc)
+    if value is None:
+        raise MalformedFrameError(f"required {label} property 0x{epc:04X} is missing")
+    if len(value) != 1:
+        raise MalformedFrameError(
+            f"{label} property 0x{epc:04X} must be 1 byte, got {len(value)}"
+        )
+    return value[0]
+
+
+def _mapped_property(mapping: dict[int, Any], raw: int, label: str, epc: int) -> Any:
+    try:
+        return mapping[raw]
+    except KeyError as exc:
+        raise MalformedFrameError(
+            f"{label} property 0x{epc:04X} has unsupported value 0x{raw:02X}"
+        ) from exc
+
+
+def _decode_diagnostics(properties: dict[int, bytes]) -> tuple[bool | None, str | None, int | None]:
+    fault_value = properties.get(0x8800)
+    fault_active: bool | None = None
+    if fault_value is not None:
+        if len(fault_value) != 1:
+            raise MalformedFrameError(
+                f"fault-status property 0x8800 must be 1 byte, got {len(fault_value)}"
+            )
+        if fault_value[0] not in (0x41, 0x42):
+            raise MalformedFrameError(
+                f"fault-status property 0x8800 has unsupported value 0x{fault_value[0]:02X}"
+            )
+        fault_active = fault_value[0] == 0x41
+
+    error_value = properties.get(0x8400)
+    if error_value is None:
+        return fault_active, None, None
+    if len(error_value) != 10:
+        raise MalformedFrameError(
+            f"error-code property 0x8400 must be 10 bytes, got {len(error_value)}"
+        )
+    text = error_value.hex()
+    prefix_byte = text[12:14]
+    prefix = "F" if prefix_byte == "46" else "H" if prefix_byte == "48" else ""
+    code = text[14:18]
+    error_code = prefix + code
+    return fault_active, error_code, int(text[18:20], 16)
+
+
+def decode_confirmed_state(frame: bytes | bytearray | memoryview) -> ConfirmedState:
+    """Decode a complete confirmed-state (``0xA1``) indication."""
+
+    raw = bytes(frame)
+    payload = _require_header(raw, 0xA1, "A1")
+    properties = _decode_tlvs(payload, raw[2])
+    power_raw = _property_byte(properties, 0x8000, "power")
+    if power_raw not in (0x30, 0x31):
+        raise MalformedFrameError(f"power property 0x8000 has unsupported value 0x{power_raw:02X}")
+    mode_raw = _property_byte(properties, 0xB000, "mode")
+    temperature_raw = _property_byte(properties, 0xB300, "target-temperature")
+    fan_raw = _property_byte(properties, 0xA000, "fan")
+    vertical_raw = _property_byte(properties, 0xF401, "vertical-vane")
+    horizontal_raw = _property_byte(properties, 0x0D01, "horizontal-vane")
+    fault_active, error_code, run_forbidden = _decode_diagnostics(properties)
+    return ConfirmedState(
+        power=power_raw == 0x30,
+        mode=_mapped_property(_HVAC_MODES, mode_raw, "mode", 0xB000),
+        target_temperature=float(temperature_raw),
+        fan=_mapped_property(_FAN_MODES, fan_raw, "fan", 0xA000),
+        vertical_vane=_mapped_property(_VERTICAL_VANE, vertical_raw, "vertical-vane", 0xF401),
+        horizontal_vane=_mapped_property(
+            _HORIZONTAL_VANE, horizontal_raw, "horizontal-vane", 0x0D01
+        ),
+        fault_active=fault_active,
+        error_code=error_code,
+        run_forbidden=run_forbidden,
+        properties=properties,
+        unknown_properties={
+            epc: value for epc, value in properties.items() if epc not in _KNOWN_STATE_EPCS
+        },
+    )
+
+
+_HVAC_MODE_BYTES = {
+    HvacMode.AUTO: 0x41,
+    HvacMode.COOL: 0x42,
+    HvacMode.HEAT: 0x43,
+    HvacMode.DRY: 0x44,
+    HvacMode.FAN_ONLY: 0x45,
+}
+
+
+def _tlv(epc: int, value: bytes) -> bytes:
+    if len(value) > 0xFF:
+        raise ProtocolError(f"property 0x{epc:04X} value is too long: {len(value)} bytes")
+    return epc.to_bytes(2, "big") + bytes((len(value),)) + value
+
+
+def encode_command(
+    *,
+    power: bool | None = None,
+    mode: HvacMode | str | None = None,
+    target_temperature: int | float | None = None,
+    beep: bool = False,
+) -> bytes:
+    """Encode a complete ``0xA0`` command frame.
+
+    Mode or temperature intent implicitly includes power-on, matching the verified
+    compound command pattern. This function is pure wire encoding; no I/O is done.
+    """
+
+    parsed_mode: HvacMode | None = None
+    if mode is not None:
+        try:
+            parsed_mode = HvacMode(mode)
+        except ValueError as exc:
+            raise ProtocolError(f"unsupported HVAC mode: {mode!r}") from exc
+
+    temperature_raw: int | None = None
+    if target_temperature is not None:
+        if isinstance(target_temperature, bool) or not isinstance(
+            target_temperature, (int, float)
+        ):
+            raise ProtocolError("target temperature must be a whole-degree number")
+        if not float(target_temperature).is_integer():
+            raise ProtocolError("target temperature must be a whole degree")
+        temperature_raw = int(target_temperature)
+        if temperature_raw < 16 or temperature_raw > 30:
+            raise ProtocolError("target temperature must be in the range 16..30")
+
+    active_intent = parsed_mode is not None or temperature_raw is not None
+    if power is None:
+        if not active_intent:
+            raise ProtocolError("a command must contain power, mode, or temperature intent")
+        power = True
+    if power is False and active_intent:
+        raise ProtocolError("power-off cannot be combined with mode or temperature intent")
+
+    properties: list[bytes] = []
+    if power is not None:
+        properties.append(_tlv(0x8000, bytes((0x30 if power else 0x31,))))
+    if parsed_mode is not None:
+        properties.append(_tlv(0xB000, bytes((_HVAC_MODE_BYTES[parsed_mode],))))
+    if temperature_raw is not None:
+        properties.append(_tlv(0xB300, bytes((temperature_raw,))))
+    if beep:
+        properties.append(_tlv(0xD000, bytes((0x41,))))
+    if not properties:
+        raise ProtocolError("a command must contain power, mode, or temperature intent")
+
+    payload = b"".join(properties)
+    if len(payload) > 0xFF:
+        raise ProtocolError(f"command payload is too long: {len(payload)} bytes")
+    return bytes((0xA0, len(payload), len(properties))) + payload
+
+
+def decode_identity(frame: bytes | bytearray | memoryview) -> Identity:
+    """Decode a complete identity (``0xB1``) indication."""
+
+    raw = bytes(frame)
+    payload = _require_header(raw, 0xB1, "B1")
+    if raw[2] != 1:
+        raise MalformedFrameError(f"B1 property count must be 1, got {raw[2]}")
+    try:
+        decoded_payload = payload.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise MalformedFrameError("B1 payload is not valid UTF-8") from exc
+    try:
+        document: Any = json.loads(decoded_payload)
+    except json.JSONDecodeError as exc:
+        raise MalformedFrameError("B1 payload is not valid JSON") from exc
+    if not isinstance(document, dict) or not isinstance(document.get("DevID"), str):
+        raise MalformedFrameError("B1 payload must contain a string DevID")
+    dev_id = document["DevID"]
+    match = _DEVID_PATTERN.fullmatch(dev_id)
+    if match is None:
+        raise MalformedFrameError(f"B1 DevID has an unsupported format: {dev_id!r}")
+    raw_mac = match.group("mac")
+    mac = ":".join(raw_mac[index : index + 2] for index in range(0, 12, 2))
+    return Identity(
+        dev_id=dev_id,
+        mac=mac,
+        category=match.group("category"),
+        model=match.group("model"),
+    )
