@@ -9,3 +9,7 @@ The first verified target is `CS-Y18KT10N`; protocol decoding remains capability
 The `DevID` returned in the air conditioner's `0xB1` indication is the authoritative, stable identifier for a Home Assistant config entry. The platform-specific BLE address is transport-routing data and may be updated without replacing the entry.
 
 Air conditioner commands are serialized per unit. A temperature or mode request while the air conditioner is off turns it on using the protocol's known-compatible compound write. Polling is fixed at 60 seconds while running and 300 seconds while off for the initial release.
+
+The first release exposes no `current_temperature` value. Supported target temperatures are restricted to whole degrees for the initially verified `CS-Y18KT10N`; fan-only mode rejects temperature-only changes. Command failures are logged and distinguished between GATT failure and missing `0xA1` confirmation, without automatically repeating a write.
+
+Beep behavior is configured independently for each air conditioner through its options. It is not a global integration setting.
