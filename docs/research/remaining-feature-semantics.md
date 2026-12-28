@@ -261,7 +261,7 @@ Their source mappings remain useful for future models but are not planning commi
 
 - **Indoor temperature:** not present in the documented captures. Use no `current_temperature` unless an external HA sensor is configured. See [`docs/panasonic-ble-ha-spec.md:7-18`](../panasonic-ble-ha-spec.md#key-characteristics).
 - **Humidity:** the mini-app supports `7A01`, but this capability/capture does not contain it. Expose only if a future `A1` actually reports it and it is not `0xFF` ([`docs/panasonic-ble-ha-spec.md:203-215`](../panasonic-ble-ha-spec.md#43-diagnostic-sensor-and-timer-properties)).
-- **Sterilization as a normal toggle:** the app has no reliable off path.
+- **Sterilization as a normal toggle:** the app has no reliable off path. Hold this feature for hardware verification rather than exposing a switch.
 - **Control-accepted guarantees:** no active-write captures exist for these remaining features; exact `A1` side effects remain open even where the outgoing command is exact.
 
 ## 4. Suggested needs-info tickets
@@ -272,6 +272,18 @@ Their source mappings remain useful for future models but are not planning commi
 4. **Timer round trip.** Choose one relative timer and one daily schedule; verify `C5xx` byte order, current-clock requirement, enabled-bit placement, persistence, and resulting `A1` values. The mini-app timing code supports this, but no live schedule capture is present.
 5. **Second Sleep meaning.** Ask what distinguishes More entries 7 and 8; both write/read `6D01`, so this may be a duplicate/legacy capability bit.
 6. **Preset conflict matrix.** Verify active/readback behavior when Powerful, Moist Cool, Sleep, Auxiliary Heat, and scene-like states are combined or changed. The mini-app has explicit compound clears, but hardware precedence is not captured.
+
+## Home Assistant state-exposure decision
+
+For fan and vane state, standard climate attributes are the useful automation surface: automations can inspect `fan_mode`, `swing_mode`, and `swing_horizontal_mode` directly on the climate entity. Preset state is similarly exposed as `preset_mode`. For example, an automation that cares whether the AC is cooling can inspect the climate entity's `state == "cool"`, while the front-door automation can separately inspect the door entity; no mirrored state sensor is needed.
+
+Independent feature state, diagnostics, and operations use separate entities only when they are not standard climate concepts: nanoeX and other feature switches, the Internal Self-Clean operation, the problem binary sensor, and fault-code/humidity sensors. This keeps climate controls native while retaining readable entities for state-based automations.
+
+## nanoeX switch-state semantics
+
+During normal HVAC operation, a nanoeX switch reads `RUN_STATUS == ON` and `NANOE == 0x2000`, regardless of `RUN_MODE`. During standalone operation it additionally reads `ALONE_NANOE == 0x01` and `RUN_MODE == FAN_ONLY`; a standalone-off confirmation can preserve `NANOE == 0x2000` and `ALONE_NANOE == 0x01` while `RUN_STATUS == OFF`.
+
+If the switch read raw `NANOE == 0x2000`, an air conditioner switched off from standalone nanoeX would incorrectly show the switch as on even though the operation is no longer running. Therefore the public switch state is **active nanoeX operation**, while the latent firmware latch remains internal protocol state. This also means toggling the switch off in standalone operation controls the same `RUN_STATUS` used by the climate entity, so the climate entity becomes `off` after confirmation.
 
 ## Bottom line
 

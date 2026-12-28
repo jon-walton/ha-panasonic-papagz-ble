@@ -32,6 +32,10 @@ _Avoid_: scene, mode switch, operating mode
 A firmware operation such as Internal Self-Clean or Sterilization whose state is represented by a dedicated EPC. It can temporarily shape or replace normal HVAC interaction, but its effect on normal controls must be based on observed confirmed state rather than assumed from the command alone.
 _Avoid_: preset, maintenance mode
 
+**Feature state entity**:
+A read/write Home Assistant entity for an independent PAPAGZ feature, such as nanoeX, panel illumination, or Auxiliary Heat. Its state is derived from the relevant confirmed-state properties and its command shares the air conditioner's serialized command transaction.
+_Avoid_: climate attribute, thermostat mode
+
 **Command transaction**:
 A serialized BLE session that connects, subscribes, obtains state, optionally writes one command frame, waits for readback, and disconnects.
 _Avoid_: persistent connection, poll request
