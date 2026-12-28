@@ -140,7 +140,11 @@ if "homeassistant" not in sys.modules:
 
     class FakeOptionsFlow:
         def __init__(self, config_entry) -> None:
-            self.config_entry = config_entry
+            self._config_entry = config_entry
+
+        @property
+        def config_entry(self):
+            return self._config_entry
 
         def async_show_form(self, *, step_id, data_schema):
             return {
