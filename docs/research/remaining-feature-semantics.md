@@ -180,7 +180,8 @@ A0 15 05 B000 01 45 F201 02 2000 C401 01 01 8000 01 31 D000 01 41
 | --- | --- | --- | --- | --- |
 | Standalone nanoeX active | `30` ON | `45` Fan | `2000` ON | `01` |
 | Standalone nanoeX power-toggled off | `31` OFF | `45` Fan | `2000` ON | `01` |
-| Normal nanoeX attached to an HVAC mode | `30` ON | current HVAC mode | `2000` or `0000` | `00` |
+| Normal nanoeX attached to a temperature-capable HVAC mode | `30` ON | current HVAC mode | `2000` or `0000` | `00` |
+| Normal nanoeX attached to active Fan | `30` ON | `45` Fan | `2000` | `01` |
 
 The mini-app's own UI parsing confirms that `F201=2000` is not sufficient to display nanoeX as operating while off. `more.js:2`, `dataInit`, shows the nanoeX item off when `RUN_STATUS` is OFF even if `NANOE` or `ALONE_NANOE` is set. `deviceIndex.js:2`, `naone`, separately exposes `aloneNanoe` when `ALONE_NANOE=1` and retains the nanoe marker.
 
@@ -196,9 +197,11 @@ active standalone nanoeX =
 
 `F201=2000, C401=01` after `RUN_STATUS=31` is best understood as a latched standalone configuration for the next on command, not an actively running purifier. This explains why the vendor can “turn off” with `F201` still ON.
 
-**Observed capture:** the two units reported `RUN_STATUS=30`, Heat mode, `F201=2000`, and `C401=00`: normal nanoeX enabled during HVAC operation. No standalone capture is present. See [`docs/panasonic-ble-ha-spec.md:373-379`](../panasonic-ble-ha-spec.md#fixture-3-a1-status-frame-unit-1-b812dafa44cc).
+**Observed capture:** the two units reported `RUN_STATUS=30`, Heat mode, `F201=2000`, and `C401=00`: normal nanoeX enabled during HVAC operation. See [`docs/panasonic-ble-ha-spec.md:373-379`](../panasonic-ble-ha-spec.md#fixture-3-a1-status-frame-unit-1-b812dafa44cc).
 
-**Needs hardware verification:** confirm the exact post-on and post-off `A1` tuples, fan airflow and panel behavior, and whether the unit preserves `RUN_MODE=45`, `F201=2000`, and `C401=01` exactly after a disconnect/reconnect. Also confirm whether a normal power-off command (without rewriting nanoe fields) differs from the app's dedicated standalone-off command.
+**Production-observed decoded tuples:** Heat + nanoeX ON → Fan used one command and confirmed `RUN_STATUS=30`, `RUN_MODE=45`, `F201=2000`, `C401=01`; nanoeX OFF from that active Fan state confirmed `RUN_STATUS=30`, `RUN_MODE=45`, `F201=0000`, `C401=00`; standalone OFF confirmed `RUN_STATUS=31`, `RUN_MODE=45`, `F201=2000`, `C401=01`. The complete raw post-write `A1` bytes were not retained. Those tuples were reconstructed in complete regression fixtures; exact outgoing frames are asserted through fake GATT.
+
+**Still needs hardware verification:** physical airflow and panel behavior, persistence across disconnect/reconnect, and whether a normal power-off command (without rewriting nanoe fields) differs from the app's dedicated standalone-off command.
 
 ### 2.3 Home Assistant model
 

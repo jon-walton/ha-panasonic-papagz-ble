@@ -448,16 +448,16 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
                                 expected_temperature = int(
                                     confirmed_snapshot.state.target_temperature
                                 )
-                            expected_alone_nanoe = bool(
-                                expected_power
-                                and expected_mode == HvacMode.FAN_ONLY
-                                and expected_nanoe
-                            )
+                            expected_alone_nanoe = False
+                    resulting_power = expected_power
+                    if patch.mode is not None:
+                        resulting_power = True
                     if (
-                        confirmed_snapshot.state.power
+                        resulting_power
                         and expected_mode == HvacMode.FAN_ONLY
                         and expected_nanoe
                     ):
+                        expected_power = True
                         expected_alone_nanoe = True
                     if patch.preset == PresetMode.BOOST:
                         expected_mode = patch.mode or confirmed_snapshot.state.mode
