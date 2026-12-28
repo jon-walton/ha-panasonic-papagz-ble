@@ -8,8 +8,10 @@ from typing import TYPE_CHECKING, Any
 from .const import (
     CONF_ADDRESS,
     CONF_BEEP_ON_COMMAND,
+    CONF_PROTOCOL_DIAGNOSTICS,
     CONFIG_ENTRY_VERSION,
     DEFAULT_BEEP_ON_COMMAND,
+    DEFAULT_PROTOCOL_DIAGNOSTICS,
     DOMAIN,
 )
 
@@ -31,6 +33,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         beep_on_command=lambda: entry.options.get(
             CONF_BEEP_ON_COMMAND,
             DEFAULT_BEEP_ON_COMMAND,
+        ),
+        protocol_diagnostics_enabled=lambda: entry.options.get(
+            CONF_PROTOCOL_DIAGNOSTICS,
+            DEFAULT_PROTOCOL_DIAGNOSTICS,
         ),
         expected_identity=_identity_from_entry(entry),
         config_entry=entry,
@@ -81,13 +87,14 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 
 async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    """Persist a per-entry command-beep preference for older entries."""
+    """Persist command and protocol-diagnostics defaults for older entries."""
 
     if entry.version > CONFIG_ENTRY_VERSION:
         return False
 
     options = dict(entry.options)
     options.setdefault(CONF_BEEP_ON_COMMAND, DEFAULT_BEEP_ON_COMMAND)
+    options.setdefault(CONF_PROTOCOL_DIAGNOSTICS, DEFAULT_PROTOCOL_DIAGNOSTICS)
     hass.config_entries.async_update_entry(
         entry,
         options=options,
