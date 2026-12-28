@@ -48,6 +48,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         (
             Platform.CLIMATE,
             Platform.BUTTON,
+            Platform.SWITCH,
             Platform.BINARY_SENSOR,
             Platform.SENSOR,
         ),
@@ -89,6 +90,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         (
             Platform.CLIMATE,
             Platform.BUTTON,
+            Platform.SWITCH,
             Platform.BINARY_SENSOR,
             Platform.SENSOR,
         ),

@@ -105,7 +105,10 @@ class CommandIntent:
     vertical_vane: VanePosition | None = None
     horizontal_vane: VanePosition | None = None
     preset: PresetMode | None = None
+    nanoe: bool | None = None
+    alone_nanoe: bool | None = None
     illumination: bool | None = None
+    aux_heat: bool | None = None
 
     def merged(
         self,
@@ -117,7 +120,10 @@ class CommandIntent:
         vertical_vane: VanePosition | None = None,
         horizontal_vane: VanePosition | None = None,
         preset: PresetMode | None = None,
+        nanoe: bool | None = None,
+        alone_nanoe: bool | None = None,
         illumination: bool | None = None,
+        aux_heat: bool | None = None,
     ) -> CommandIntent:
         """Apply later intent, allowing off to supersede active fields."""
 
@@ -132,9 +138,14 @@ class CommandIntent:
                     or self.preset == PresetMode.NONE
                     else None
                 ),
+                nanoe=nanoe if nanoe is not None else self.nanoe,
+                alone_nanoe=(
+                    alone_nanoe if alone_nanoe is not None else self.alone_nanoe
+                ),
                 illumination=(
                     illumination if illumination is not None else self.illumination
                 ),
+                aux_heat=aux_heat if aux_heat is not None else self.aux_heat,
             )
         active_fields = (
             mode is not None
@@ -162,9 +173,14 @@ class CommandIntent:
                 else self.horizontal_vane
             ),
             preset=preset if preset is not None else self.preset,
+            nanoe=nanoe if nanoe is not None else self.nanoe,
+            alone_nanoe=(
+                alone_nanoe if alone_nanoe is not None else self.alone_nanoe
+            ),
             illumination=(
                 illumination if illumination is not None else self.illumination
             ),
+            aux_heat=aux_heat if aux_heat is not None else self.aux_heat,
         )
 
     def matches(self, state: ConfirmedState) -> bool:
@@ -187,10 +203,13 @@ class CommandIntent:
                 or state.horizontal_vane == self.horizontal_vane
             )
             and (self.preset is None or state.preset_mode == self.preset)
+            and (self.nanoe is None or state.nanoe == self.nanoe)
+            and (self.alone_nanoe is None or state.alone_nanoe == self.alone_nanoe)
             and (
                 self.illumination is None
                 or state.illumination == self.illumination
             )
+            and (self.aux_heat is None or state.aux_heat == self.aux_heat)
         )
 
 
@@ -294,7 +313,10 @@ class ConfirmedState:
     boost: bool | None
     sleep: bool | None
     moist_cool: bool | None
+    nanoe: bool | None
+    alone_nanoe: bool | None
     illumination: bool | None
+    aux_heat: bool | None
     fault_active: bool | None
     error_code: str | None
     run_forbidden: int | None
@@ -582,6 +604,26 @@ def _decode_preset_bit(properties: dict[int, bytes], epc: int) -> bool | None:
     return value[0] == 1
 
 
+def _decode_boolean_property(
+    properties: dict[int, bytes], epc: int, *, label: str, on_bytes: bytes = b"\x01"
+) -> bool | None:
+    """Decode a feature EPC without synthesizing state from another property."""
+
+    value = properties.get(epc)
+    if value is None:
+        return None
+    if len(value) != len(on_bytes):
+        raise MalformedFrameError(
+            f"{label} property 0x{epc:04X} must be {len(on_bytes)} byte"
+            f"{'s' if len(on_bytes) != 1 else ''}, got {len(value)}"
+        )
+    if value == on_bytes:
+        return True
+    if value == bytes(len(on_bytes)):
+        return False
+    return None
+
+
 def _decode_illumination(properties: dict[int, bytes]) -> bool | None:
     value = properties.get(0xC101)
     if value is None:
@@ -642,7 +684,16 @@ def decode_confirmed_state(frame: bytes | bytearray | memoryview) -> ConfirmedSt
         boost=_decode_preset_bit(properties, 0x6F01),
         sleep=_decode_preset_bit(properties, 0x6D01),
         moist_cool=_decode_preset_bit(properties, 0x6E01),
+        nanoe=_decode_boolean_property(
+            properties, 0xF201, label="nanoeX", on_bytes=b"\x20\x00"
+        ),
+        alone_nanoe=_decode_boolean_property(
+            properties, 0xC401, label="standalone nanoeX"
+        ),
         illumination=_decode_illumination(properties),
+        aux_heat=_decode_boolean_property(
+            properties, 0x6C01, label="Auxiliary Heat"
+        ),
         fault_active=fault_active,
         error_code=error_code,
         run_forbidden=run_forbidden,
@@ -679,11 +730,24 @@ def _tlv(epc: int, value: bytes) -> bytes:
     return epc.to_bytes(2, "big") + bytes((len(value),)) + value
 
 
+def _set_tlv(properties: list[bytes], epc: int, value: bytes) -> None:
+    """Set one EPC in command order, replacing a compound command's default."""
+
+    replacement = _tlv(epc, value)
+    for index, property_tlv in enumerate(properties):
+        if int.from_bytes(property_tlv[:2], "big") == epc:
+            properties[index] = replacement
+            return
+    properties.append(replacement)
+
+
 def encode_command(
     intent: CommandIntent,
     *,
+    confirmed_power: bool | None = None,
     confirmed_mode: HvacMode | None = None,
     confirmed_target_temperature: int | float | None = None,
+    confirmed_alone_nanoe: bool | None = None,
     beep: bool = False,
 ) -> bytes:
     """Encode one cohesive intent as a complete ``0xA0`` command frame.
@@ -791,6 +855,9 @@ def encode_command(
         or parsed_vertical is not None
         or parsed_horizontal is not None
         or parsed_preset is not None
+        or intent.nanoe is not None
+        or intent.illumination is not None
+        or intent.aux_heat is not None
     )
     power = intent.power
     if power is None and active_power_intent:
@@ -805,7 +872,42 @@ def encode_command(
         )
 
     properties: list[bytes] = []
-    if parsed_preset == PresetMode.BOOST:
+    nanoe_only = (
+        intent.nanoe is not None
+        and parsed_mode is None
+        and encoded_temperature is None
+        and parsed_fan is None
+        and parsed_vertical is None
+        and parsed_horizontal is None
+        and parsed_preset is None
+        and power is None
+        and intent.aux_heat is None
+    )
+    if nanoe_only:
+        if confirmed_mode is None or confirmed_power is None:
+            raise ProtocolError("nanoeX requires confirmed air-conditioner state")
+        standalone = bool(confirmed_alone_nanoe)
+        if standalone or not confirmed_power:
+            if not intent.nanoe and not standalone:
+                raise ProtocolError("nanoeX is already inactive while powered off")
+            properties.extend(
+                (
+                    _tlv(0x8000, b"\x30" if intent.nanoe else b"\x31"),
+                    _tlv(0xB000, bytes((_HVAC_MODE_BYTES[HvacMode.FAN_ONLY],))),
+                    _tlv(0xF201, b"\x20\x00"),
+                    _tlv(0xC401, b"\x01"),
+                )
+            )
+        else:
+            properties.extend(
+                (
+                    _tlv(0x8000, b"\x30"),
+                    _tlv(0xB000, bytes((_HVAC_MODE_BYTES[confirmed_mode],))),
+                    _tlv(0xF201, b"\x20\x00" if intent.nanoe else b"\x00\x00"),
+                    _tlv(0xC401, b"\x00"),
+                )
+            )
+    elif parsed_preset == PresetMode.BOOST:
         assert preset_mode is not None and temperature_raw is not None
         properties.extend(
             (
@@ -887,6 +989,43 @@ def encode_command(
             properties.append(_tlv(0xB000, bytes((_HVAC_MODE_BYTES[parsed_mode],))))
             properties.append(_tlv(0xC401, b"\x00"))
 
+    if parsed_preset is not None and confirmed_alone_nanoe:
+        property_epcs = [int.from_bytes(prop[:2], "big") for prop in properties]
+        if 0xC401 not in property_epcs:
+            properties.append(_tlv(0xC401, b"\x00"))
+
+    if intent.nanoe is not None and not nanoe_only:
+        if power is False:
+            raise ProtocolError("nanoeX cannot be combined with explicit power-off")
+        if confirmed_mode is None:
+            raise ProtocolError("nanoeX requires a confirmed HVAC mode")
+        command_mode = parsed_mode or preset_mode or confirmed_mode
+        property_epcs = [int.from_bytes(prop[:2], "big") for prop in properties]
+        if 0x8000 not in property_epcs:
+            properties.append(_tlv(0x8000, b"\x30"))
+        if 0xB000 not in property_epcs:
+            properties.append(
+                _tlv(0xB000, bytes((_HVAC_MODE_BYTES[command_mode],)))
+            )
+        property_epcs = [int.from_bytes(prop[:2], "big") for prop in properties]
+        nanoe_tlv = _tlv(
+            0xF201, b"\x20\x00" if intent.nanoe else b"\x00\x00"
+        )
+        alone_tlv = _tlv(0xC401, b"\x00")
+        if 0xC401 in property_epcs:
+            alone_index = property_epcs.index(0xC401)
+            properties[alone_index] = alone_tlv
+            properties.insert(alone_index, nanoe_tlv)
+        else:
+            properties.extend((nanoe_tlv, alone_tlv))
+
+    if intent.illumination is not None:
+        _set_tlv(
+            properties, 0xC101, b"\x01" if intent.illumination else b"\x00"
+        )
+    if intent.aux_heat is not None:
+        _set_tlv(properties, 0x6C01, b"\x01" if intent.aux_heat else b"\x00")
+
     if parsed_preset not in (None, PresetMode.NONE):
         if parsed_vertical is not None:
             properties.append(
@@ -900,7 +1039,7 @@ def encode_command(
         properties.append(_tlv(0xD000, bytes((0x41,))))
     if not properties:
         raise ProtocolError(
-            "a command must contain power, mode, temperature, fan, or vane intent"
+            "a command must contain power, climate, or feature intent"
         )
 
     payload = b"".join(properties)
