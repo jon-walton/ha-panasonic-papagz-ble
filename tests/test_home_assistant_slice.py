@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 from types import ModuleType, SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 
 class FakeDataUpdateCoordinator:
@@ -17,6 +18,9 @@ class FakeDataUpdateCoordinator:
 
     async def async_refresh(self) -> None:
         self.data = await self._async_update_data()
+
+    async def async_config_entry_first_refresh(self) -> None:
+        await self.async_refresh()
 
     def async_set_updated_data(self, data) -> None:
         self.data = data
@@ -76,7 +80,23 @@ if "homeassistant" not in sys.modules:
             "homeassistant.components.climate.const"
         ),
         "homeassistant.const": ModuleType("homeassistant.const"),
+        "voluptuous": ModuleType("voluptuous"),
     }
+
+    class FakeRequired:
+        def __init__(self, key, *, default=None) -> None:
+            self.key = key
+            self.default = default
+
+        def __hash__(self) -> int:
+            return hash(self.key)
+
+    class FakeSchema:
+        def __init__(self, schema) -> None:
+            self.schema = schema
+
+    modules["voluptuous"].Required = FakeRequired
+    modules["voluptuous"].Schema = FakeSchema
 
     class FakeAbortFlow(Exception):
         def __init__(self, result) -> None:
@@ -107,13 +127,33 @@ if "homeassistant" not in sys.modules:
                         }
                     )
 
-        def async_create_entry(self, *, title, data):
-            return {"type": "create_entry", "title": title, "data": data}
+        def async_create_entry(self, *, title, data, options=None):
+            return {
+                "type": "create_entry",
+                "title": title,
+                "data": data,
+                "options": options or {},
+            }
 
         def async_abort(self, *, reason):
             return {"type": "abort", "reason": reason}
 
+    class FakeOptionsFlow:
+        def __init__(self, config_entry) -> None:
+            self.config_entry = config_entry
+
+        def async_show_form(self, *, step_id, data_schema):
+            return {
+                "type": "form",
+                "step_id": step_id,
+                "data_schema": data_schema,
+            }
+
+        def async_create_entry(self, *, title, data):
+            return {"type": "create_entry", "title": title, "data": data}
+
     modules["homeassistant.config_entries"].ConfigFlow = FakeConfigFlow
+    modules["homeassistant.config_entries"].OptionsFlow = FakeOptionsFlow
     modules["homeassistant.config_entries"].ConfigEntry = object
     modules["homeassistant.core"].HomeAssistant = object
     modules["homeassistant.exceptions"].ConfigEntryNotReady = RuntimeError
@@ -138,8 +178,15 @@ if "homeassistant" not in sys.modules:
     sys.modules.update(modules)
 
 
+from custom_components.panasonic_papagz_ble import (  # noqa: E402
+    async_migrate_entry,
+    async_setup_entry,
+)
 from custom_components.panasonic_papagz_ble.client import PapagzClient  # noqa: E402
-from custom_components.panasonic_papagz_ble.config_flow import PAPAGZConfigFlow  # noqa: E402
+from custom_components.panasonic_papagz_ble.config_flow import (  # noqa: E402
+    PAPAGZConfigFlow,
+    PAPAGZOptionsFlow,
+)
 from custom_components.panasonic_papagz_ble.coordinator import PAPAGZCoordinator  # noqa: E402
 from custom_components.panasonic_papagz_ble.climate import PAPAGZClimate  # noqa: E402
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError  # noqa: E402
@@ -264,6 +311,7 @@ class ConfigFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["data"]["mac"], "B8:12:DA:FA:44:CC")
         self.assertEqual(result["data"]["category"], "0900")
         self.assertEqual(result["data"]["model"], "CS-Y18KT10N")
+        self.assertEqual(result["options"], {"beep_on_command": True})
 
     async def test_discovery_without_b1_aborts_without_address_unique_id(self) -> None:
         flow = PAPAGZConfigFlow()
@@ -315,6 +363,50 @@ class ConfigFlowTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(raised.exception.result["reason"], "already_configured")
         self.assertEqual(entry.data["address"], "new-route")
+
+    async def test_migration_stores_default_beep_for_existing_entries(self) -> None:
+        class FakeConfigEntries:
+            def __init__(self) -> None:
+                self.updated = []
+
+            def async_update_entry(self, entry, **kwargs) -> None:
+                self.updated.append((entry, kwargs))
+                entry.options = kwargs["options"]
+                entry.version = kwargs["version"]
+
+        config_entries = FakeConfigEntries()
+        entry = SimpleNamespace(version=1, options={})
+
+        migrated = await async_migrate_entry(
+            SimpleNamespace(config_entries=config_entries), entry
+        )
+
+        self.assertTrue(migrated)
+        self.assertEqual(entry.options, {"beep_on_command": True})
+        self.assertEqual(entry.version, 2)
+        self.assertEqual(len(config_entries.updated), 1)
+
+    async def test_options_flow_starts_on_and_saves_edits_without_gatt(self) -> None:
+        entry = SimpleNamespace(options={"beep_on_command": True})
+        flow = PAPAGZConfigFlow.async_get_options_flow(entry)
+
+        form = await flow.async_step_init()
+
+        marker, value = next(iter(form["data_schema"].schema.items()))
+        self.assertEqual(marker.key, "beep_on_command")
+        self.assertTrue(marker.default)
+        self.assertIs(value, bool)
+
+        result = await flow.async_step_init({"beep_on_command": False})
+
+        self.assertEqual(
+            result,
+            {
+                "type": "create_entry",
+                "title": "",
+                "data": {"beep_on_command": False},
+            },
+        )
 
     async def test_nonconnectable_discovery_is_rejected_before_gatt(self) -> None:
         flow = PAPAGZConfigFlow()
@@ -390,6 +482,123 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(entity.hvac_mode, HVACMode.COOL)
         self.assertEqual(entity.target_temperature, 21.0)
+
+    async def test_entries_apply_independent_live_options_without_connecting_on_edit(self) -> None:
+        first_initial = DiscoveryGatt((b1_for("AAAAAAAAAAAA_0900_CS-Y18KT10N"), A1_OFF))
+        first_beep = ControlGatt(initial_state=A1_OFF, confirmations=(A1,))
+        first_silent = ControlGatt(initial_state=A1, confirmations=(A1_OFF,))
+        second_initial = DiscoveryGatt((b1_for("BBBBBBBBBBBB_0900_CS-Y18KT10N"), A1_OFF))
+        second_silent = ControlGatt(initial_state=A1_OFF, confirmations=(A1,))
+        first_transports = iter((first_initial, first_beep, first_silent))
+        second_transports = iter((second_initial, second_silent))
+        connector_calls = 0
+
+        def client_factory(*, address, **kwargs):
+            nonlocal connector_calls
+
+            async def connector(*_args, **_kwargs):
+                nonlocal connector_calls
+                connector_calls += 1
+                transports = first_transports if address == "address-one" else second_transports
+                return next(transports)
+
+            return PapagzClient(
+                address=address,
+                device=object(),
+                connector=connector,
+                indication_timeout=0.01,
+                **kwargs,
+            )
+
+        class FakeConfigEntries:
+            async def async_forward_entry_setups(self, _entry, _platforms) -> None:
+                pass
+
+        first_entry = SimpleNamespace(
+            entry_id="entry-one",
+            unique_id="AAAAAAAAAAAA_0900_CS-Y18KT10N",
+            data={"address": "address-one"},
+            options={"beep_on_command": True},
+        )
+        second_entry = SimpleNamespace(
+            entry_id="entry-two",
+            unique_id="BBBBBBBBBBBB_0900_CS-Y18KT10N",
+            data={"address": "address-two"},
+            options={"beep_on_command": False},
+        )
+        hass = SimpleNamespace(data={}, config_entries=FakeConfigEntries())
+
+        with patch(
+            "custom_components.panasonic_papagz_ble.coordinator.PapagzClient",
+            side_effect=client_factory,
+        ):
+            await async_setup_entry(hass, first_entry)
+            await async_setup_entry(hass, second_entry)
+
+            first = PAPAGZClimate(hass.data["panasonic_papagz_ble"]["entry-one"])
+            second = PAPAGZClimate(hass.data["panasonic_papagz_ble"]["entry-two"])
+            await first.async_turn_on()
+            await second.async_turn_on()
+
+            self.assertEqual(
+                first_beep.writes[0][1],
+                bytes.fromhex("a0080280000130d0000141"),
+            )
+            self.assertEqual(
+                second_silent.writes[0][1],
+                bytes.fromhex("a0040180000130"),
+            )
+
+            calls_before_edit = connector_calls
+            options_flow = PAPAGZConfigFlow.async_get_options_flow(first_entry)
+            options_result = await options_flow.async_step_init(
+                {"beep_on_command": False}
+            )
+            first_entry.options = options_result["data"]
+
+            self.assertEqual(connector_calls, calls_before_edit)
+            self.assertEqual(len(first_silent.writes), 0)
+
+            await first.async_turn_off()
+
+        self.assertEqual(calls_before_edit, 4)
+        self.assertEqual(connector_calls, 5)
+        self.assertEqual(
+            first_silent.writes[0][1],
+            bytes.fromhex("a0040180000131"),
+        )
+
+    async def test_beep_disabled_writes_complete_silent_compound_frame(self) -> None:
+        confirmation = A1.replace(bytes.fromhex("b3000113"), bytes.fromhex("b3000115"))
+        confirmation = confirmation.replace(
+            bytes.fromhex("b0000143"), bytes.fromhex("b0000142")
+        )
+        transport = ControlGatt(initial_state=A1_OFF, confirmations=(confirmation,))
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(transport),
+                indication_timeout=0.01,
+            ),
+            beep_on_command=False,
+        )
+        await coordinator.async_refresh()
+
+        await PAPAGZClimate(coordinator).async_set_temperature(
+            temperature=21, hvac_mode=HVACMode.COOL
+        )
+
+        self.assertEqual(
+            transport.writes,
+            [(
+                "0000b006-0000-1000-8000-00805f9b34fb",
+                bytes.fromhex("a00c0380000130b0000142b3000115"),
+                True,
+            )],
+        )
 
     async def test_temperature_only_turns_off_unit_on_with_one_beep_enabled_frame(self) -> None:
         confirmation = A1.replace(bytes.fromhex("b3000113"), bytes.fromhex("b3000117"))

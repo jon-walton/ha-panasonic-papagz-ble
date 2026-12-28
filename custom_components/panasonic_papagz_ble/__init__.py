@@ -4,7 +4,13 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from .const import CONF_ADDRESS, DOMAIN
+from .const import (
+    CONF_ADDRESS,
+    CONF_BEEP_ON_COMMAND,
+    CONFIG_ENTRY_VERSION,
+    DEFAULT_BEEP_ON_COMMAND,
+    DOMAIN,
+)
 
 if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigEntry
@@ -19,7 +25,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     from .coordinator import PAPAGZCoordinator
 
-    coordinator = PAPAGZCoordinator(hass, entry.data[CONF_ADDRESS])
+    coordinator = PAPAGZCoordinator(
+        hass,
+        entry.data[CONF_ADDRESS],
+        beep_on_command=lambda: entry.options.get(
+            CONF_BEEP_ON_COMMAND,
+            DEFAULT_BEEP_ON_COMMAND,
+        ),
+    )
     try:
         await coordinator.async_config_entry_first_refresh()
     except Exception as exc:
@@ -47,7 +60,16 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 
 async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    """Retain the initial config-entry schema."""
+    """Persist a per-entry command-beep preference for older entries."""
 
-    del hass, entry
+    if entry.version > CONFIG_ENTRY_VERSION:
+        return False
+
+    options = dict(entry.options)
+    options.setdefault(CONF_BEEP_ON_COMMAND, DEFAULT_BEEP_ON_COMMAND)
+    hass.config_entries.async_update_entry(
+        entry,
+        options=options,
+        version=CONFIG_ENTRY_VERSION,
+    )
     return True
