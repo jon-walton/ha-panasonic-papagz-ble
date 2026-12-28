@@ -19,6 +19,17 @@
         "name": "Rescan BLE route"
       }
     },
+    "switch": {
+      "nanoex": {
+        "name": "nanoeX"
+      },
+      "illumination": {
+        "name": "Panel illumination"
+      },
+      "aux_heat": {
+        "name": "Auxiliary Heat"
+      }
+    },
     "binary_sensor": {
       "fault": {
         "name": "Fault"

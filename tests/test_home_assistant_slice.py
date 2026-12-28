@@ -61,6 +61,10 @@ class FakeButtonEntity:
     pass
 
 
+class FakeSwitchEntity:
+    pass
+
+
 class FakeBinarySensorEntity:
     pass
 
@@ -124,6 +128,7 @@ if "homeassistant" not in sys.modules:
         ),
         "homeassistant.components": ModuleType("homeassistant.components"),
         "homeassistant.components.button": ModuleType("homeassistant.components.button"),
+        "homeassistant.components.switch": ModuleType("homeassistant.components.switch"),
         "homeassistant.components.binary_sensor": ModuleType(
             "homeassistant.components.binary_sensor"
         ),
@@ -229,6 +234,7 @@ if "homeassistant" not in sys.modules:
     )
     modules["homeassistant.helpers.update_coordinator"].UpdateFailed = RuntimeError
     modules["homeassistant.components.button"].ButtonEntity = FakeButtonEntity
+    modules["homeassistant.components.switch"].SwitchEntity = FakeSwitchEntity
     modules["homeassistant.components.binary_sensor"].BinarySensorEntity = (
         FakeBinarySensorEntity
     )
@@ -246,6 +252,7 @@ if "homeassistant" not in sys.modules:
     modules["homeassistant.const"].Platform = SimpleNamespace(
         CLIMATE="climate",
         BUTTON="button",
+        SWITCH="switch",
         BINARY_SENSOR="binary_sensor",
         SENSOR="sensor",
     )
@@ -624,7 +631,7 @@ class ConfigFlowTests(unittest.IsolatedAsyncioTestCase):
         coordinator = hass.data["panasonic_papagz_ble"]["entry-one"]
         self.assertEqual(
             hass.config_entries.platforms,
-            ("climate", "button", "binary_sensor", "sensor"),
+            ("climate", "button", "switch", "binary_sensor", "sensor"),
         )
         self.assertFalse(coordinator.initial_refresh_task.done())
         coordinator.initial_refresh_task.cancel()
@@ -870,6 +877,410 @@ class ProtocolDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
 
 
 class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
+    async def test_feature_switches_are_capability_gated_with_confirmed_state(self) -> None:
+        from custom_components.panasonic_papagz_ble.switch import (
+            PAPAGZAuxHeatSwitch,
+            PAPAGZIlluminationSwitch,
+            PAPAGZNanoeSwitch,
+            async_setup_entry as async_setup_switches,
+        )
+
+        transport = DiscoveryGatt((B1, A1))
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(transport),
+                indication_timeout=0.01,
+            ),
+        )
+        added: list[list[object]] = []
+
+        await async_setup_switches(
+            SimpleNamespace(data={"panasonic_papagz_ble": {"entry-one": coordinator}}),
+            SimpleNamespace(entry_id="entry-one"),
+            lambda entities: added.extend([list(entities)]),
+        )
+        self.assertEqual(added, [])
+        await coordinator.async_refresh()
+
+        entities = [entity for batch in added for entity in batch]
+        self.assertEqual(
+            [type(entity) for entity in entities],
+            [PAPAGZNanoeSwitch, PAPAGZIlluminationSwitch, PAPAGZAuxHeatSwitch],
+        )
+        self.assertEqual(
+            [entity.unique_id for entity in entities],
+            [
+                "B812DAFA44CC_0900_CS-Y18KT10N_nanoex",
+                "B812DAFA44CC_0900_CS-Y18KT10N_illumination",
+                "B812DAFA44CC_0900_CS-Y18KT10N_aux_heat",
+            ],
+        )
+        self.assertTrue(all(entity.device_info == entities[0].device_info for entity in entities))
+        self.assertTrue(entities[0].is_on)
+        self.assertFalse(entities[1].is_on)
+        self.assertTrue(entities[2].is_on)
+        self.assertTrue(all(entity.available for entity in entities))
+
+    async def test_unsupported_feature_switches_are_not_created_after_setup(self) -> None:
+        from custom_components.panasonic_papagz_ble.switch import async_setup_entry
+
+        class UnsupportedFeatureGatt(DiscoveryGatt):
+            async def read_gatt_char(self, _uuid) -> bytes:
+                for frame in self.frames:
+                    self.callback(None, bytearray(frame))
+                return b"0,80,228,0,0,0"
+
+        transport = UnsupportedFeatureGatt((B1, A1))
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(transport),
+                indication_timeout=0.01,
+            ),
+        )
+        added: list[list[object]] = []
+
+        await async_setup_entry(
+            SimpleNamespace(data={"panasonic_papagz_ble": {"entry-one": coordinator}}),
+            SimpleNamespace(entry_id="entry-one"),
+            lambda entities: added.extend([list(entities)]),
+        )
+        await coordinator.async_refresh()
+
+        self.assertEqual(added, [])
+
+    async def test_nanoex_normal_and_standalone_paths_write_exact_fake_gatt_frames(self) -> None:
+        from custom_components.panasonic_papagz_ble.switch import PAPAGZNanoeSwitch
+
+        normal_off = A1.replace(
+            bytes.fromhex("f201022000"), bytes.fromhex("f201020000")
+        )
+        standalone_on = A1.replace(
+            bytes.fromhex("b0000143"), bytes.fromhex("b0000145")
+        ).replace(bytes.fromhex("c4010100"), bytes.fromhex("c4010101"))
+        standalone_off = standalone_on.replace(
+            bytes.fromhex("80000130"), bytes.fromhex("80000131")
+        )
+        cases = (
+            ("normal_on", normal_off, A1, True),
+            ("normal_off", A1, normal_off, False),
+            ("standalone_on", A1_OFF, standalone_on, True),
+            ("standalone_off", standalone_on, standalone_off, False),
+        )
+        normal_prefixes = {
+            True: "80000130b0000143f201022000c4010100",
+            False: "80000130b0000143f201020000c4010100",
+        }
+        standalone_prefixes = {
+            True: "80000130b0000145f201022000c4010101",
+            False: "80000131b0000145f201022000c4010101",
+        }
+        for beep in (True, False):
+            for name, initial, confirmation, requested in cases:
+                with self.subTest(beep=beep, path=name):
+                    transport = ControlGatt(
+                        initial_state=initial, confirmations=(confirmation,)
+                    )
+                    coordinator = PAPAGZCoordinator(
+                        None,
+                        "address-one",
+                        client=PapagzClient(
+                            address="address-one",
+                            ble_device=object(),
+                            connector=lambda *_args, **_kwargs: _resolved(transport),
+                            indication_timeout=0.01,
+                        ),
+                        beep_on_command=beep,
+                    )
+                    await coordinator.async_refresh()
+                    entity = PAPAGZNanoeSwitch(coordinator)
+
+                    if requested:
+                        await entity.async_turn_on()
+                    else:
+                        await entity.async_turn_off()
+
+                    prefix = (
+                        standalone_prefixes[requested]
+                        if name.startswith("standalone")
+                        else normal_prefixes[requested]
+                    )
+                    body = bytes.fromhex(prefix)
+                    if beep:
+                        expected = bytes((0xA0, len(body) + 4, 5)) + body + bytes.fromhex(
+                            "d0000141"
+                        )
+                    else:
+                        expected = bytes((0xA0, len(body), 4)) + body
+                    self.assertEqual(transport.writes[0][1], expected)
+                    self.assertEqual(entity.is_on, requested and confirmation != standalone_off)
+
+    async def test_illumination_and_aux_heat_write_exact_fake_gatt_frames(self) -> None:
+        from custom_components.panasonic_papagz_ble.switch import (
+            PAPAGZAuxHeatSwitch,
+            PAPAGZIlluminationSwitch,
+        )
+
+        illumination_on = A1_OFF.replace(
+            bytes.fromhex("c1010100"), bytes.fromhex("c1010101")
+        )
+        aux_off = A1.replace(bytes.fromhex("6c010101"), bytes.fromhex("6c010100"))
+        cases = (
+            (PAPAGZIlluminationSwitch, "on", A1_OFF, illumination_on, 0xC101, True),
+            (PAPAGZIlluminationSwitch, "off", illumination_on, A1_OFF, 0xC101, False),
+            (PAPAGZAuxHeatSwitch, "on", aux_off, A1, 0x6C01, True),
+            (PAPAGZAuxHeatSwitch, "off", A1, aux_off, 0x6C01, False),
+        )
+        for beep in (True, False):
+            for entity_type, action, initial, confirmation, epc, requested in cases:
+                with self.subTest(beep=beep, feature=entity_type.__name__, action=action):
+                    transport = ControlGatt(
+                        initial_state=initial, confirmations=(confirmation,)
+                    )
+                    coordinator = PAPAGZCoordinator(
+                        None,
+                        "address-one",
+                        client=PapagzClient(
+                            address="address-one",
+                            ble_device=object(),
+                            connector=lambda *_args, **_kwargs: _resolved(transport),
+                            indication_timeout=0.01,
+                        ),
+                        beep_on_command=beep,
+                    )
+                    await coordinator.async_refresh()
+                    entity = entity_type(coordinator)
+
+                    if requested:
+                        await entity.async_turn_on()
+                    else:
+                        await entity.async_turn_off()
+
+                    body = epc.to_bytes(2, "big") + bytes((1, int(requested)))
+                    if beep:
+                        expected = bytes((0xA0, 8, 2)) + body + bytes.fromhex(
+                            "d0000141"
+                        )
+                    else:
+                        expected = bytes((0xA0, 4, 1)) + body
+                    self.assertEqual(transport.writes[0][1], expected)
+                    self.assertEqual(entity.is_on, requested)
+
+    async def test_feature_and_climate_intent_share_one_coalesced_transaction(self) -> None:
+        from custom_components.panasonic_papagz_ble.switch import (
+            PAPAGZIlluminationSwitch,
+            PAPAGZNanoeSwitch,
+        )
+
+        initial = A1.replace(
+            bytes.fromhex("f201022000"), bytes.fromhex("f201020000")
+        )
+        confirmation = A1.replace(
+            bytes.fromhex("b0000143"), bytes.fromhex("b0000142")
+        ).replace(bytes.fromhex("c1010100"), bytes.fromhex("c1010101"))
+        transport = ControlGatt(initial_state=initial, confirmations=(confirmation,))
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(transport),
+                indication_timeout=0.01,
+            ),
+            command_coalesce_delay=0.01,
+        )
+        await coordinator.async_refresh()
+        climate = PAPAGZClimate(coordinator)
+        nanoe = PAPAGZNanoeSwitch(coordinator)
+        illumination = PAPAGZIlluminationSwitch(coordinator)
+
+        await asyncio.gather(
+            climate.async_set_hvac_mode(HVACMode.COOL),
+            nanoe.async_turn_on(),
+            illumination.async_turn_on(),
+        )
+
+        self.assertEqual(
+            transport.writes[0][1],
+            bytes.fromhex(
+                "a01d07b300011380000130b0000142"
+                "f201022000c4010100c1010101d0000141"
+            ),
+        )
+        self.assertEqual(climate.hvac_mode, HVACMode.COOL)
+        self.assertTrue(nanoe.is_on)
+        self.assertTrue(illumination.is_on)
+
+    async def test_standalone_nanoex_coalesces_with_illumination(self) -> None:
+        from custom_components.panasonic_papagz_ble.switch import (
+            PAPAGZIlluminationSwitch,
+            PAPAGZNanoeSwitch,
+        )
+
+        confirmation = A1.replace(
+            bytes.fromhex("b0000143"), bytes.fromhex("b0000145")
+        ).replace(bytes.fromhex("c4010100"), bytes.fromhex("c4010101")).replace(
+            bytes.fromhex("c1010100"), bytes.fromhex("c1010101")
+        )
+        transport = ControlGatt(
+            initial_state=A1_OFF, confirmations=(confirmation,)
+        )
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(transport),
+                indication_timeout=0.01,
+            ),
+            command_coalesce_delay=0.01,
+        )
+        await coordinator.async_refresh()
+        nanoe = PAPAGZNanoeSwitch(coordinator)
+        illumination = PAPAGZIlluminationSwitch(coordinator)
+
+        await asyncio.gather(
+            nanoe.async_turn_on(), illumination.async_turn_on()
+        )
+
+        self.assertEqual(
+            transport.writes[0][1],
+            bytes.fromhex(
+                "a01906"
+                "80000130b0000145f201022000c4010101c1010101d0000141"
+            ),
+        )
+        self.assertTrue(nanoe.is_on)
+        self.assertTrue(illumination.is_on)
+
+    async def test_climate_mode_and_preset_exit_standalone_nanoex(self) -> None:
+        standalone = A1.replace(
+            bytes.fromhex("b0000143"), bytes.fromhex("b0000145")
+        ).replace(bytes.fromhex("c4010100"), bytes.fromhex("c4010101"))
+        normal_mode = standalone.replace(
+            bytes.fromhex("b0000145"), bytes.fromhex("b0000142")
+        ).replace(bytes.fromhex("c4010101"), bytes.fromhex("c4010100"))
+        preset_none = standalone.replace(
+            bytes.fromhex("c4010101"), bytes.fromhex("c4010100")
+        )
+        cases = (
+            (
+                "mode",
+                lambda entity: entity.async_set_hvac_mode(HVACMode.COOL),
+                normal_mode,
+                "a01405b300011380000130b0000142c4010100d0000141",
+            ),
+            (
+                "preset",
+                lambda entity: entity.async_set_preset_mode("none"),
+                preset_none,
+                "a014056f0101006e0101006d010100c4010100d0000141",
+            ),
+        )
+        for name, request, confirmation, expected in cases:
+            with self.subTest(path=name):
+                transport = ControlGatt(
+                    initial_state=standalone, confirmations=(confirmation,)
+                )
+                coordinator = PAPAGZCoordinator(
+                    None,
+                    "address-one",
+                    client=PapagzClient(
+                        address="address-one",
+                        ble_device=object(),
+                        connector=lambda *_args, **_kwargs: _resolved(transport),
+                        indication_timeout=0.01,
+                    ),
+                )
+                await coordinator.async_refresh()
+
+                await request(PAPAGZClimate(coordinator))
+
+                self.assertEqual(transport.writes[0][1], bytes.fromhex(expected))
+                self.assertFalse(coordinator.data.state.alone_nanoe)
+
+    async def test_feature_switch_state_does_not_change_without_matching_a1(self) -> None:
+        from custom_components.panasonic_papagz_ble.switch import PAPAGZNanoeSwitch
+
+        transport = ControlGatt(initial_state=A1, confirmations=(A1,))
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(transport),
+                indication_timeout=0.01,
+            ),
+        )
+        await coordinator.async_refresh()
+        entity = PAPAGZNanoeSwitch(coordinator)
+
+        with self.assertRaisesRegex(HomeAssistantError, "without a matching A1"):
+            await entity.async_turn_off()
+
+        self.assertTrue(entity.is_on)
+        self.assertTrue(coordinator.data.state.nanoe)
+        self.assertEqual(len(transport.writes), 1)
+
+    async def test_feature_entities_use_operational_state_and_heat_availability(self) -> None:
+        from custom_components.panasonic_papagz_ble.switch import (
+            PAPAGZAuxHeatSwitch,
+            PAPAGZNanoeSwitch,
+        )
+
+        transport = DiscoveryGatt((B1, A1_OFF))
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(transport),
+                indication_timeout=0.01,
+            ),
+        )
+        await coordinator.async_refresh()
+
+        self.assertFalse(PAPAGZNanoeSwitch(coordinator).is_on)
+        self.assertTrue(PAPAGZAuxHeatSwitch(coordinator).available)
+
+    async def test_aux_heat_rejects_coalesced_non_heat_mode_before_write(self) -> None:
+        from custom_components.panasonic_papagz_ble.switch import PAPAGZAuxHeatSwitch
+
+        transport = ControlGatt(initial_state=A1, confirmations=())
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(transport),
+                indication_timeout=0.01,
+            ),
+            command_coalesce_delay=0.01,
+        )
+        await coordinator.async_refresh()
+
+        results = await asyncio.gather(
+            PAPAGZClimate(coordinator).async_set_hvac_mode(HVACMode.COOL),
+            PAPAGZAuxHeatSwitch(coordinator).async_turn_on(),
+            return_exceptions=True,
+        )
+
+        self.assertTrue(all(isinstance(result, Exception) for result in results))
+        self.assertTrue(any("confirmed Heat" in str(result) for result in results))
+        self.assertEqual(transport.writes, [])
+
     async def test_fault_diagnostics_expose_confirmed_problem_and_decoded_code(self) -> None:
         faulty = A1.replace(
             bytes.fromhex("84000a2a00000b010000000000"),
