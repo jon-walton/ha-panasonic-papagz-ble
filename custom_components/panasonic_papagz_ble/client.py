@@ -229,12 +229,18 @@ class PapagzClient:
                     "the bleak-retry-connector requirement is unavailable"
                 ) from exc
             name = getattr(ble_device, "name", None) or self.address
+            ble_device_callback = (
+                (lambda: self._resolve_ble_device())
+                if self._ble_device is None and self._hass is not None
+                else None
+            )
             return await establish_connection(
                 BleakClient,
                 ble_device,
                 name,
                 disconnected_callback=None,
-                max_attempts=1,
+                max_attempts=3,
+                ble_device_callback=ble_device_callback,
                 timeout=self._connect_timeout,
             )
 
