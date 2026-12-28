@@ -391,6 +391,7 @@ class PapagzClient:
                             self.address,
                             exc,
                         )
+                        await asyncio.sleep(0.25)
                         continue
                     break
                 else:
