@@ -14,7 +14,15 @@ from .client import AirConditionerSnapshot, PapagzClient, PapagzClientError
 from .config_entry import snapshot_entry_data
 from .const import DEFAULT_BEEP_ON_COMMAND, DOMAIN
 from .discovery import async_discover_papagz
-from .protocol import CommandIntent, HvacMode, Identity, ProtocolError, encode_command
+from .protocol import (
+    CommandIntent,
+    FanMode,
+    HvacMode,
+    Identity,
+    PresetMode,
+    ProtocolError,
+    encode_command,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -113,6 +121,8 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
             details["mode"] = str(intent.mode)
         if intent.target_temperature is not None:
             details["target_temperature"] = intent.target_temperature
+        if intent.preset is not None:
+            details["preset"] = str(intent.preset)
         return details
 
     def _record_command_confirmation(
@@ -165,9 +175,15 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
 
     def _record_transaction_success(
         self, snapshot: AirConditionerSnapshot
-    ) -> None:
+    ) -> AirConditionerSnapshot:
         previous_failures = self._consecutive_transaction_failures
         self._consecutive_transaction_failures = 0
+        previous_snapshot = self._latest_confirmed_snapshot or self.data
+        previous_state = previous_snapshot.state if previous_snapshot else None
+        snapshot = replace(
+            snapshot,
+            state=snapshot.state.with_retained_preset_bits(previous_state),
+        )
         self._latest_confirmed_snapshot = snapshot
         self.identity = snapshot.identity
         self._log_novel_protocol_values(snapshot)
@@ -192,6 +208,7 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
                 self.address,
                 previous_failures,
             )
+        return snapshot
 
     async def async_write_command(self, intent: CommandIntent) -> None:
         """Merge this intent for 250 ms, then wait for one confirmed transaction."""
@@ -206,6 +223,7 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
                 fan=intent.fan,
                 vertical_vane=intent.vertical_vane,
                 horizontal_vane=intent.horizontal_vane,
+                preset=intent.preset,
             )
             self._pending_command_waiters.append(waiter)
             if self._command_flush_task is None:
@@ -239,6 +257,28 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
                         raise CommandValidationError(
                             "confirmed state is not available yet"
                         )
+                    if patch.preset is not None and patch.preset not in (
+                        confirmed_snapshot.capabilities.preset_modes
+                    ):
+                        raise CommandValidationError(
+                            f"unsupported preset mode: {patch.preset.value!r}"
+                        )
+                    if patch.preset == PresetMode.BOOST and (
+                        not confirmed_snapshot.state.power
+                        or confirmed_snapshot.state.mode
+                        not in (HvacMode.COOL, HvacMode.HEAT)
+                    ):
+                        raise CommandValidationError(
+                            "boost requires the air conditioner to be confirmed active "
+                            "in Cool or Heat mode"
+                        )
+                    if (
+                        patch.preset == PresetMode.SLEEP
+                        and confirmed_snapshot.state.mode == HvacMode.FAN_ONLY
+                    ):
+                        raise CommandValidationError(
+                            "sleep is not supported in fan-only operation"
+                        )
                     if (
                         patch.target_temperature is not None
                         and (patch.mode or confirmed_snapshot.state.mode)
@@ -250,6 +290,7 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
                     try:
                         frame = encode_command(
                             patch,
+                            confirmed_mode=confirmed_snapshot.state.mode,
                             confirmed_target_temperature=(
                                 confirmed_snapshot.state.target_temperature
                             ),
@@ -264,14 +305,48 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
                             "rejected", patch, write_attempted=False
                         )
                         raise CommandValidationError(str(exc)) from exc
+                    expected_mode = patch.mode
                     expected_temperature = (
                         int(patch.target_temperature)
                         if patch.target_temperature is not None
                         else None
                     )
+                    expected_fan = patch.fan
+                    expected_illumination = None
+                    if patch.preset == PresetMode.BOOST:
+                        expected_mode = patch.mode or confirmed_snapshot.state.mode
+                        expected_temperature = int(
+                            patch.target_temperature
+                            if patch.target_temperature is not None
+                            else confirmed_snapshot.state.target_temperature
+                        )
+                    elif patch.preset == PresetMode.MOIST_COOL:
+                        expected_mode = HvacMode.COOL
+                        expected_temperature = int(
+                            patch.target_temperature
+                            if patch.target_temperature is not None
+                            else confirmed_snapshot.state.target_temperature
+                        )
+                    elif patch.preset == PresetMode.SLEEP:
+                        expected_mode = patch.mode or confirmed_snapshot.state.mode
+                        expected_temperature = int(
+                            patch.target_temperature
+                            if patch.target_temperature is not None
+                            else confirmed_snapshot.state.target_temperature
+                        )
+                        expected_fan = patch.fan or FanMode.QUIET
+                        expected_illumination = True
+                    elif patch.preset == PresetMode.NONE:
+                        expected_mode = patch.mode or confirmed_snapshot.state.mode
+                        expected_temperature = int(
+                            patch.target_temperature
+                            if patch.target_temperature is not None
+                            else confirmed_snapshot.state.target_temperature
+                        )
                     expected_power = patch.power
                     if expected_power is None and (
-                        patch.vertical_vane is not None
+                        patch.preset == PresetMode.NONE
+                        or patch.vertical_vane is not None
                         or patch.horizontal_vane is not None
                     ):
                         expected_power = confirmed_snapshot.state.power
@@ -280,11 +355,13 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
                             frame,
                             expected=CommandIntent(
                                 power=expected_power,
-                                mode=patch.mode,
+                                mode=expected_mode,
                                 target_temperature=expected_temperature,
-                                fan=patch.fan,
+                                fan=expected_fan,
                                 vertical_vane=patch.vertical_vane,
                                 horizontal_vane=patch.horizontal_vane,
+                                preset=patch.preset,
+                                illumination=expected_illumination,
                             ),
                         )
                     except Exception as exc:
@@ -300,11 +377,13 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
                         if write_attempted:
                             self._pending_confirmation = CommandIntent(
                                 power=expected_power,
-                                mode=patch.mode,
-                                target_temperature=patch.target_temperature,
-                                fan=patch.fan,
+                                mode=expected_mode,
+                                target_temperature=expected_temperature,
+                                fan=expected_fan,
                                 vertical_vane=patch.vertical_vane,
                                 horizontal_vane=patch.horizontal_vane,
+                                preset=patch.preset,
+                                illumination=expected_illumination,
                             )
                         raise
                     snapshot = replace(confirmed_snapshot, state=state)
@@ -312,7 +391,7 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
                     self._record_command_confirmation(
                         "confirmed", patch, write_attempted=True
                     )
-                    self._record_transaction_success(snapshot)
+                    snapshot = self._record_transaction_success(snapshot)
                     self.async_set_updated_data(snapshot)
             except Exception as exc:
                 for waiter in waiters:
@@ -398,7 +477,7 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
                     )
                     self.address = address
                     self.client = candidate_client
-                    self._record_transaction_success(snapshot)
+                    snapshot = self._record_transaction_success(snapshot)
                     self.async_set_updated_data(snapshot)
                     _LOGGER.info(
                         "PAPAGZ %s recovered at newly discovered BLE route %s",
@@ -446,7 +525,7 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
                         "the BLE address resolved to a different PAPAGZ DevID; "
                         "leaving the entry unavailable"
                     )
-                self._record_transaction_success(snapshot)
+                snapshot = self._record_transaction_success(snapshot)
         except (OSError, TimeoutError, ProtocolError, PapagzClientError) as exc:
             self._record_transaction_failure()
             raise UpdateFailed(str(exc)) from exc

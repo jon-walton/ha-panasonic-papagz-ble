@@ -85,6 +85,8 @@ class ClimateEntityFeature:
     FAN_MODE = 8
     SWING_MODE = 16
     SWING_HORIZONTAL_MODE = 32
+    PRESET_MODE = 64
+    PRESET_MODE = 64
 
     def __new__(cls, value):
         return value
@@ -294,6 +296,19 @@ A1_OFF = A1.replace(bytes.fromhex("80000130"), bytes.fromhex("80000131"))
 def with_humidity(frame: bytes, raw: int) -> bytes:
     payload = frame[3:] + bytes.fromhex("7a0101") + bytes((raw,))
     return bytes((0xA1, len(payload), frame[2] + 1)) + payload
+
+
+def without_epc(frame: bytes, epc: int) -> bytes:
+    payload = frame[3:]
+    offset = 0
+    while offset < len(payload):
+        value_length = payload[offset + 2]
+        end = offset + 3 + value_length
+        if int.from_bytes(payload[offset : offset + 2], "big") == epc:
+            payload = payload[:offset] + payload[end:]
+            return bytes((0xA1, len(payload), frame[2] - 1)) + payload
+        offset = end
+    raise AssertionError(f"EPC 0x{epc:04X} not found")
 
 
 def b1_for(dev_id: str) -> bytes:
@@ -1020,6 +1035,77 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
             entity.supported_features & ClimateEntityFeature.SWING_HORIZONTAL_MODE
         )
 
+    async def test_climate_exposes_capability_derived_preset_modes(self) -> None:
+        transport = DiscoveryGatt((B1, A1))
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(transport),
+                indication_timeout=0.01,
+            ),
+        )
+        await coordinator.async_refresh()
+
+        entity = PAPAGZClimate(coordinator)
+
+        self.assertEqual(
+            entity.preset_modes,
+            ["none", "boost", "sleep", "moist_cool"],
+        )
+        self.assertEqual(entity.preset_mode, "none")
+        self.assertTrue(entity.supported_features & ClimateEntityFeature.PRESET_MODE)
+
+    async def test_climate_exposes_capability_derived_preset_modes(self) -> None:
+        transport = DiscoveryGatt((B1, A1))
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(transport),
+                indication_timeout=0.01,
+            ),
+        )
+        await coordinator.async_refresh()
+
+        entity = PAPAGZClimate(coordinator)
+
+        self.assertEqual(
+            entity.preset_modes,
+            ["none", "boost", "sleep", "moist_cool"],
+        )
+        self.assertEqual(entity.preset_mode, "none")
+        self.assertTrue(entity.supported_features & ClimateEntityFeature.PRESET_MODE)
+
+    async def test_missing_preset_epc_retains_last_confirmed_bit_without_raw_merge(self) -> None:
+        sleep = A1.replace(bytes.fromhex("6d010100"), bytes.fromhex("6d010101"))
+        omitted_sleep = without_epc(sleep, 0x6D01)
+        transports = iter(
+            (DiscoveryGatt((B1, sleep)), DiscoveryGatt((B1, omitted_sleep)))
+        )
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(next(transports)),
+                indication_timeout=0.01,
+            ),
+        )
+        await coordinator.async_refresh()
+        entity = PAPAGZClimate(coordinator)
+        self.assertEqual(entity.preset_mode, "sleep")
+
+        await coordinator.async_refresh()
+
+        self.assertEqual(entity.preset_mode, "sleep")
+        self.assertNotIn(0x6D01, coordinator.data.state.properties)
+
     async def test_unsupported_airflow_services_fail_before_fake_gatt_write(self) -> None:
         transport = ControlGatt(
             initial_state=A1_OFF,
@@ -1235,6 +1321,252 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(transport.writes[0][1], expected)
                         self.assertFalse(entity.coordinator.data.state.power)
 
+
+    async def test_boost_writes_exact_complete_heat_frame(self) -> None:
+        confirmation = A1.replace(
+            bytes.fromhex("6f010100"), bytes.fromhex("6f010101")
+        )
+        transport = ControlGatt(initial_state=A1, confirmations=(confirmation,))
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(transport),
+                indication_timeout=0.01,
+            ),
+        )
+        await coordinator.async_refresh()
+
+        await PAPAGZClimate(coordinator).async_set_preset_mode("boost")
+
+        self.assertEqual(
+            transport.writes[0][1],
+            bytes.fromhex(
+                "a02409"
+                "b0000143b30001136c010101c4010100"
+                "6f0101016e0101006d01010080000130d0000141"
+            ),
+        )
+        self.assertEqual(coordinator.data.state.preset_mode.value, "boost")
+
+    async def test_invalid_preset_state_paths_fail_before_fake_gatt_write(self) -> None:
+        cases = (
+            (A1_OFF, "boost", "confirmed active"),
+            (
+                A1.replace(bytes.fromhex("b0000143"), bytes.fromhex("b0000141")),
+                "boost",
+                "confirmed active",
+            ),
+            (
+                A1.replace(bytes.fromhex("b0000143"), bytes.fromhex("b0000144")),
+                "boost",
+                "confirmed active",
+            ),
+            (
+                A1.replace(bytes.fromhex("b0000143"), bytes.fromhex("b0000145")),
+                "boost",
+                "confirmed active",
+            ),
+            (
+                A1.replace(bytes.fromhex("b0000143"), bytes.fromhex("b0000145")),
+                "sleep",
+                "fan-only",
+            ),
+        )
+        for initial, preset, message in cases:
+            with self.subTest(preset=preset, initial_mode=initial.hex()):
+                transport = ControlGatt(initial_state=initial, confirmations=())
+                coordinator = PAPAGZCoordinator(
+                    None,
+                    "address-one",
+                    client=PapagzClient(
+                        address="address-one",
+                        ble_device=object(),
+                        connector=lambda *_args, **_kwargs: _resolved(transport),
+                        indication_timeout=0.01,
+                    ),
+                )
+                await coordinator.async_refresh()
+
+                with self.assertRaisesRegex(ServiceValidationError, message):
+                    await PAPAGZClimate(coordinator).async_set_preset_mode(preset)
+
+                self.assertEqual(transport.writes, [])
+
+    async def test_unsupported_preset_is_not_exposed_or_writable(self) -> None:
+        transport = ControlGatt(
+            initial_state=A1,
+            confirmations=(),
+            capability_payload=b"0,83,196,46,0,0",
+        )
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(transport),
+                indication_timeout=0.01,
+            ),
+        )
+        await coordinator.async_refresh()
+        entity = PAPAGZClimate(coordinator)
+
+        self.assertNotIn("sleep", entity.preset_modes)
+        with self.assertRaisesRegex(ServiceValidationError, "unsupported preset"):
+            await entity.async_set_preset_mode("sleep")
+        self.assertEqual(transport.writes, [])
+
+    async def test_every_preset_path_writes_exact_beep_and_silent_frames(self) -> None:
+        boost_cool_initial = A1.replace(
+            bytes.fromhex("b0000143"), bytes.fromhex("b0000142")
+        )
+        boost_cool_confirmation = boost_cool_initial.replace(
+            bytes.fromhex("6f010100"), bytes.fromhex("6f010101")
+        )
+        sleep_initial = A1_OFF
+        sleep_confirmation = A1.replace(
+            bytes.fromhex("6d010100"), bytes.fromhex("6d010101")
+        ).replace(
+            bytes.fromhex("a0000141"), bytes.fromhex("a0000131")
+        ).replace(
+            bytes.fromhex("c1010100"), bytes.fromhex("c1010101")
+        )
+        moist_confirmation = boost_cool_confirmation.replace(
+            bytes.fromhex("6f010101"), bytes.fromhex("6f010100")
+        ).replace(
+            bytes.fromhex("6e010100"), bytes.fromhex("6e010101")
+        )
+        none_initial = sleep_confirmation
+
+        cases = (
+            (
+                "boost_heat",
+                "boost",
+                A1,
+                A1.replace(bytes.fromhex("6f010100"), bytes.fromhex("6f010101")),
+                "a02008b0000143b30001136c010101c40101006f0101016e0101006d01010080000130",
+            ),
+            (
+                "boost_cool",
+                "boost",
+                boost_cool_initial,
+                boost_cool_confirmation,
+                "a02008b0000142b30001136c010100c40101006f0101016e0101006d01010080000130",
+            ),
+            (
+                "sleep_from_off",
+                "sleep",
+                sleep_initial,
+                sleep_confirmation,
+                "a018066d0101016f0101006e010100a000013180000130c1010101",
+            ),
+            (
+                "moist_cool_from_off",
+                "moist_cool",
+                A1_OFF,
+                moist_confirmation,
+                "a0200880000130b00001426e0101016f0101006d010100c4010100b30001136c010100",
+            ),
+            (
+                "none",
+                "none",
+                none_initial,
+                A1,
+                "a00c036f0101006e0101006d010100",
+            ),
+        )
+        for beep in (True, False):
+            for name, requested, initial, confirmation, expected_hex in cases:
+                with self.subTest(beep=beep, preset=name):
+                    transport = ControlGatt(
+                        initial_state=initial, confirmations=(confirmation,)
+                    )
+                    coordinator = PAPAGZCoordinator(
+                        None,
+                        "address-one",
+                        client=PapagzClient(
+                            address="address-one",
+                            ble_device=object(),
+                            connector=lambda *_args, **_kwargs: _resolved(transport),
+                            indication_timeout=0.01,
+                        ),
+                        beep_on_command=beep,
+                    )
+                    await coordinator.async_refresh()
+
+                    await PAPAGZClimate(coordinator).async_set_preset_mode(requested)
+
+                    expected = bytes.fromhex(expected_hex)
+                    if beep:
+                        expected = bytes(
+                            (expected[0], expected[1] + 4, expected[2] + 1)
+                        ) + expected[3:] + bytes.fromhex("d0000141")
+                    self.assertEqual(transport.writes[0][1], expected)
+
+    async def test_preset_and_temperature_share_the_coordinator_transaction(self) -> None:
+        confirmation = A1.replace(
+            bytes.fromhex("6f010100"), bytes.fromhex("6f010101")
+        ).replace(
+            bytes.fromhex("b3000113"), bytes.fromhex("b3000115")
+        )
+        transport = ControlGatt(initial_state=A1, confirmations=(confirmation,))
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(transport),
+                indication_timeout=0.01,
+            ),
+            command_coalesce_delay=0.01,
+        )
+        await coordinator.async_refresh()
+        entity = PAPAGZClimate(coordinator)
+
+        await asyncio.gather(
+            entity.async_set_preset_mode("boost"),
+            entity.async_set_temperature(temperature=21),
+        )
+
+        self.assertEqual(len(transport.writes), 1)
+        self.assertEqual(
+            transport.writes[0][1],
+            bytes.fromhex(
+                "a02409b0000143b30001156c010101c4010100"
+                "6f0101016e0101006d01010080000130d0000141"
+            ),
+        )
+        self.assertEqual(entity.native_target_temperature, 21.0)
+        self.assertEqual(entity.preset_mode, "boost")
+
+    async def test_sleep_waits_for_matching_fan_and_illumination_readback(self) -> None:
+        preset_only = A1.replace(
+            bytes.fromhex("6d010100"), bytes.fromhex("6d010101")
+        )
+        transport = ControlGatt(initial_state=A1_OFF, confirmations=(preset_only,))
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(transport),
+                indication_timeout=0.01,
+            ),
+        )
+        await coordinator.async_refresh()
+        entity = PAPAGZClimate(coordinator)
+
+        with self.assertRaisesRegex(HomeAssistantError, "without a matching A1"):
+            await entity.async_set_preset_mode("sleep")
+
+        self.assertEqual(entity.preset_mode, "none")
+        self.assertEqual(entity.fan_mode, "auto")
+        self.assertEqual(len(transport.writes), 1)
 
     async def test_power_on_writes_beep_enabled_frame_and_commits_matching_confirmation(self) -> None:
         transport = ControlGatt(initial_state=A1_OFF, confirmations=(A1,))
