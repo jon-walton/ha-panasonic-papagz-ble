@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "ha-panasonic-papagz-ble"
 version = "0.1.0"
-description = "Pure protocol and read-only tooling for Panasonic PAPAGZ BLE air conditioners"
+description = "Home Assistant integration and read-only tooling for Panasonic PAPAGZ BLE air conditioners"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = []

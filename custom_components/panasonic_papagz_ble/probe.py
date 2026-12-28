@@ -10,6 +10,12 @@ from dataclasses import dataclass
 import json
 from typing import Any, Callable
 
+from .const import (
+    INDICATE_CHARACTERISTIC_UUID,
+    PAPAGZ_LOCAL_NAMES,
+    READ_CHARACTERISTIC_UUID,
+    SERVICE_UUID,
+)
 from .protocol import (
     Capabilities,
     ConfirmedState,
@@ -21,11 +27,7 @@ from .protocol import (
 )
 
 
-SERVICE_UUID = "0000ff01-0000-1000-8000-00805f9b34fb"
-INDICATE_CHARACTERISTIC_UUID = "0000b007-0000-1000-8000-00805f9b34fb"
-READ_CHARACTERISTIC_UUID = "0000b008-0000-1000-8000-00805f9b34fb"
-
-_PAPAGZ_NAMES = ("PAPAGZ-CZ", "PAPAGZ-CS", "PAPAGZ#")
+_PAPAGZ_NAMES = PAPAGZ_LOCAL_NAMES
 
 
 class ProbeTimeoutError(TimeoutError):
