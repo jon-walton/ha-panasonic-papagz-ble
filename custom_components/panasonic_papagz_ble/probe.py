@@ -405,6 +405,8 @@ def _print_result(result: ProbeResult) -> None:
             "long_fan_scale": result.capabilities.long_fan_scale,
             "supports_nanoe": result.capabilities.supports_nanoe,
             "supports_moist_cool": result.capabilities.supports_moist_cool,
+            "supports_strong_cool": result.capabilities.supports_strong_cool,
+            "supports_strong_heat": result.capabilities.supports_strong_heat,
             "supports_powerful": result.capabilities.supports_powerful,
             "supports_sleep": result.capabilities.supports_sleep,
             "supports_self_clean": result.capabilities.supports_self_clean,

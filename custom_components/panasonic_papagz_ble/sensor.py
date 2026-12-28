@@ -14,6 +14,7 @@ from homeassistant.const import PERCENTAGE
 from .const import DOMAIN
 from .coordinator import PAPAGZCoordinator
 from .diagnostic_entity import PAPAGZDiagnosticEntity
+from .entity import add_entities_once_when_ready
 
 
 async def async_setup_entry(hass: Any, entry: Any, async_add_entities: Any) -> None:
@@ -22,24 +23,12 @@ async def async_setup_entry(hass: Any, entry: Any, async_add_entities: Any) -> N
     coordinator: PAPAGZCoordinator = hass.data[DOMAIN][entry.entry_id]
     async_add_entities([PAPAGZFaultCodeSensor(coordinator)])
 
-    humidity_added = _has_valid_humidity(coordinator)
-    remove_listener = None
-
-    def add_humidity_after_first_observation() -> None:
-        nonlocal humidity_added, remove_listener
-        if humidity_added or not _has_valid_humidity(coordinator):
-            return
-        humidity_added = True
-        async_add_entities([PAPAGZHumiditySensor(coordinator)])
-        if remove_listener is not None:
-            remove_listener()
-
-    if humidity_added:
-        async_add_entities([PAPAGZHumiditySensor(coordinator)])
-    else:
-        remove_listener = coordinator.async_add_listener(
-            add_humidity_after_first_observation
-        )
+    add_entities_once_when_ready(
+        coordinator,
+        predicate=lambda: _has_valid_humidity(coordinator),
+        entities=lambda: [PAPAGZHumiditySensor(coordinator)],
+        async_add_entities=async_add_entities,
+    )
 
 
 def _has_valid_humidity(coordinator: PAPAGZCoordinator) -> bool:

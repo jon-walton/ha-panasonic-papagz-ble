@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import timedelta
+from enum import StrEnum
 import logging
 from typing import Any, Callable
 
@@ -33,6 +34,61 @@ class CommandValidationError(ValueError):
 
 class RescanError(RuntimeError):
     """A recovery rescan did not establish a safe replacement route."""
+
+
+class CommandConfirmationStatus(StrEnum):
+    """Stable outcomes for an attempted command confirmation."""
+
+    CONFIRMED = "confirmed"
+    CONFIRMED_BY_LATER_POLL = "confirmed_by_later_poll"
+    REJECTED = "rejected"
+    UNCONFIRMED = "unconfirmed"
+    FAILED = "failed"
+
+
+def _intent_details(intent: CommandIntent) -> dict[str, Any]:
+    details: dict[str, Any] = {}
+    if intent.power is not None:
+        details["power"] = intent.power
+    if intent.mode is not None:
+        details["mode"] = str(intent.mode)
+    if intent.target_temperature is not None:
+        details["target_temperature"] = intent.target_temperature
+    if intent.fan is not None:
+        details["fan"] = str(intent.fan)
+    if intent.vertical_vane is not None:
+        details["vertical_vane"] = str(intent.vertical_vane)
+    if intent.horizontal_vane is not None:
+        details["horizontal_vane"] = str(intent.horizontal_vane)
+    if intent.preset is not None:
+        details["preset"] = str(intent.preset)
+    if intent.nanoe is not None:
+        details["nanoe"] = intent.nanoe
+    if intent.alone_nanoe is not None:
+        details["alone_nanoe"] = intent.alone_nanoe
+    if intent.illumination is not None:
+        details["illumination"] = intent.illumination
+    if intent.aux_heat is not None:
+        details["aux_heat"] = intent.aux_heat
+    return details
+
+
+@dataclass(frozen=True)
+class CommandConfirmation:
+    """Immutable typed result of the latest command transaction."""
+
+    status: CommandConfirmationStatus
+    write_attempted: bool
+    expected: CommandIntent
+
+    def as_diagnostics(self) -> dict[str, Any]:
+        """Return a detached JSON-safe representation."""
+
+        return {
+            "status": str(self.status),
+            "write_attempted": self.write_attempted,
+            "expected": _intent_details(self.expected),
+        }
 
 
 class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
@@ -71,7 +127,7 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
         self._beep_on_command = beep_on_command
         self._protocol_diagnostics_enabled = protocol_diagnostics_enabled
         self._seen_protocol_values: set[tuple[int, bytes]] = set()
-        self._last_command_confirmation: dict[str, Any] | None = None
+        self._last_command_confirmation: CommandConfirmation | None = None
         self.identity = expected_identity
         self._expected_identity = expected_identity
         self._pending_intent = CommandIntent()
@@ -97,52 +153,27 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
         return self._latest_confirmed_snapshot
 
     @property
-    def last_command_confirmation(self) -> dict[str, Any] | None:
-        """Return a detached copy of the latest command-confirmation result."""
+    def last_command_confirmation(self) -> CommandConfirmation | None:
+        """Return the immutable latest command-confirmation result."""
 
-        if self._last_command_confirmation is None:
-            return None
-        result = dict(self._last_command_confirmation)
-        expected = result.get("expected")
-        if isinstance(expected, dict):
-            result["expected"] = dict(expected)
-        return result
+        return self._last_command_confirmation
 
     def _is_protocol_diagnostics_enabled(self) -> bool:
         value = self._protocol_diagnostics_enabled
         return bool(value() if callable(value) else value)
 
-    @staticmethod
-    def _intent_details(intent: CommandIntent) -> dict[str, Any]:
-        details: dict[str, Any] = {}
-        if intent.power is not None:
-            details["power"] = intent.power
-        if intent.mode is not None:
-            details["mode"] = str(intent.mode)
-        if intent.target_temperature is not None:
-            details["target_temperature"] = intent.target_temperature
-        if intent.preset is not None:
-            details["preset"] = str(intent.preset)
-        if intent.nanoe is not None:
-            details["nanoe"] = intent.nanoe
-        if intent.illumination is not None:
-            details["illumination"] = intent.illumination
-        if intent.aux_heat is not None:
-            details["aux_heat"] = intent.aux_heat
-        return details
-
     def _record_command_confirmation(
         self,
-        status: str,
+        status: CommandConfirmationStatus,
         intent: CommandIntent,
         *,
         write_attempted: bool,
     ) -> None:
-        self._last_command_confirmation = {
-            "status": status,
-            "write_attempted": write_attempted,
-            "expected": self._intent_details(intent),
-        }
+        self._last_command_confirmation = CommandConfirmation(
+            status=status,
+            write_attempted=write_attempted,
+            expected=intent,
+        )
 
     def _log_novel_protocol_values(self, snapshot: AirConditionerSnapshot) -> None:
         if not self._is_protocol_diagnostics_enabled():
@@ -199,7 +230,7 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
             and self._pending_confirmation.matches(snapshot.state)
         ):
             self._record_command_confirmation(
-                "confirmed_by_later_poll",
+                CommandConfirmationStatus.CONFIRMED_BY_LATER_POLL,
                 self._pending_confirmation,
                 write_attempted=True,
             )
@@ -302,16 +333,13 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
                             )
                         ):
                             requested_mode = HvacMode.FAN_ONLY
-                        if requested_mode != HvacMode.HEAT:
+                        if (
+                            not confirmed_snapshot.state.power
+                            or requested_mode != HvacMode.HEAT
+                        ):
                             raise CommandValidationError(
-                                "Auxiliary Heat requires confirmed Heat mode"
+                                "Auxiliary Heat requires confirmed Heat mode with power on"
                             )
-                    if patch.preset is not None and patch.preset not in (
-                        confirmed_snapshot.capabilities.preset_modes
-                    ):
-                        raise CommandValidationError(
-                            f"unsupported preset mode: {patch.preset.value!r}"
-                        )
                     if patch.preset == PresetMode.BOOST and (
                         not confirmed_snapshot.state.power
                         or confirmed_snapshot.state.mode
@@ -320,6 +348,14 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
                         raise CommandValidationError(
                             "boost requires the air conditioner to be confirmed active "
                             "in Cool or Heat mode"
+                        )
+                    if patch.preset is not None and patch.preset not in (
+                        confirmed_snapshot.capabilities.preset_modes_for_mode(
+                            confirmed_snapshot.state.mode
+                        )
+                    ):
+                        raise CommandValidationError(
+                            f"unsupported preset mode: {patch.preset.value!r}"
                         )
                     if (
                         patch.preset == PresetMode.SLEEP
@@ -355,7 +391,9 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
                         )
                     except ProtocolError as exc:
                         self._record_command_confirmation(
-                            "rejected", patch, write_attempted=False
+                            CommandConfirmationStatus.REJECTED,
+                            patch,
+                            write_attempted=False,
                         )
                         raise CommandValidationError(str(exc)) from exc
                     expected_mode = patch.mode
@@ -442,22 +480,23 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
                         or patch.aux_heat is not None
                     ):
                         expected_power = confirmed_snapshot.state.power
+                    expected_intent = CommandIntent(
+                        power=expected_power,
+                        mode=expected_mode,
+                        target_temperature=expected_temperature,
+                        fan=expected_fan,
+                        vertical_vane=patch.vertical_vane,
+                        horizontal_vane=patch.horizontal_vane,
+                        preset=patch.preset,
+                        nanoe=expected_nanoe,
+                        alone_nanoe=expected_alone_nanoe,
+                        illumination=expected_illumination,
+                        aux_heat=patch.aux_heat,
+                    )
                     try:
                         state = await self.client.async_write_command(
                             frame,
-                            expected=CommandIntent(
-                                power=expected_power,
-                                mode=expected_mode,
-                                target_temperature=expected_temperature,
-                                fan=expected_fan,
-                                vertical_vane=patch.vertical_vane,
-                                horizontal_vane=patch.horizontal_vane,
-                                preset=patch.preset,
-                                nanoe=expected_nanoe,
-                                alone_nanoe=expected_alone_nanoe,
-                                illumination=expected_illumination,
-                                aux_heat=patch.aux_heat,
-                            ),
+                            expected=expected_intent,
                         )
                     except Exception as exc:
                         self._record_transaction_failure()
@@ -465,29 +504,23 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
                             isinstance(exc, PapagzClientError) and exc.write_attempted
                         )
                         self._record_command_confirmation(
-                            "unconfirmed" if write_attempted else "failed",
+                            (
+                                CommandConfirmationStatus.UNCONFIRMED
+                                if write_attempted
+                                else CommandConfirmationStatus.FAILED
+                            ),
                             patch,
                             write_attempted=write_attempted,
                         )
                         if write_attempted:
-                            self._pending_confirmation = CommandIntent(
-                                power=expected_power,
-                                mode=expected_mode,
-                                target_temperature=expected_temperature,
-                                fan=expected_fan,
-                                vertical_vane=patch.vertical_vane,
-                                horizontal_vane=patch.horizontal_vane,
-                                preset=patch.preset,
-                                nanoe=expected_nanoe,
-                                alone_nanoe=expected_alone_nanoe,
-                                illumination=expected_illumination,
-                                aux_heat=patch.aux_heat,
-                            )
+                            self._pending_confirmation = expected_intent
                         raise
                     snapshot = replace(confirmed_snapshot, state=state)
                     self._pending_confirmation = None
                     self._record_command_confirmation(
-                        "confirmed", patch, write_attempted=True
+                        CommandConfirmationStatus.CONFIRMED,
+                        patch,
+                        write_attempted=True,
                     )
                     snapshot = self._record_transaction_success(snapshot)
                     self.async_set_updated_data(snapshot)

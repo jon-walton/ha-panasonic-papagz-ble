@@ -37,6 +37,8 @@ def _capabilities_snapshot(snapshot: AirConditionerSnapshot) -> dict[str, Any]:
         "supports_fresh_air": capabilities.supports_fresh_air,
         "supports_nanoe": capabilities.supports_nanoe,
         "supports_moist_cool": capabilities.supports_moist_cool,
+        "supports_strong_cool": capabilities.supports_strong_cool,
+        "supports_strong_heat": capabilities.supports_strong_heat,
         "supports_powerful": capabilities.supports_powerful,
         "supports_sleep": capabilities.supports_sleep,
         "supports_self_clean": capabilities.supports_self_clean,
@@ -66,6 +68,7 @@ def _confirmed_state_snapshot(snapshot: AirConditionerSnapshot) -> dict[str, Any
         "fault_active": state.fault_active,
         "error_code": state.error_code,
         "run_forbidden": state.run_forbidden,
+        "humidity": state.humidity,
     }
 
 
@@ -75,6 +78,7 @@ def protocol_diagnostics_payload(
     """Build a JSON-safe opt-in snapshot without route or identity fields."""
 
     snapshot = coordinator.latest_confirmed_snapshot or coordinator.data
+    confirmation = coordinator.last_command_confirmation
     payload: dict[str, Any] = {
         "enabled": True,
         "warning": (
@@ -85,7 +89,9 @@ def protocol_diagnostics_payload(
         "parsed_confirmed_state": None,
         "known_epcs": {},
         "unknown_epcs": {},
-        "command_confirmation": coordinator.last_command_confirmation,
+        "command_confirmation": (
+            confirmation.as_diagnostics() if confirmation is not None else None
+        ),
     }
     if snapshot is None:
         return payload

@@ -225,7 +225,8 @@ class Capabilities:
     supports_fresh_air: bool
     supports_nanoe: bool
     supports_moist_cool: bool
-    supports_powerful: bool
+    supports_strong_cool: bool
+    supports_strong_heat: bool
     supports_sleep: bool
     supports_self_clean: bool
     supports_illumination: bool
@@ -236,16 +237,18 @@ class Capabilities:
     def fan_modes(self) -> tuple[FanMode, ...]:
         """Return public fan choices supported by the declared scale."""
 
-        if self.long_fan_scale:
-            return (
-                FanMode.AUTO,
-                FanMode.QUIET,
-                FanMode.LOW,
-                FanMode.MEDIUM,
-                FanMode.HIGH,
-                FanMode.TURBO,
-            )
-        return (FanMode.AUTO, FanMode.LOW, FanMode.MEDIUM, FanMode.HIGH)
+        if not self.long_fan_scale:
+            # The capability bit identifies a short scale, but the available
+            # evidence does not establish its public-to-wire mapping.
+            return ()
+        return (
+            FanMode.AUTO,
+            FanMode.QUIET,
+            FanMode.LOW,
+            FanMode.MEDIUM,
+            FanMode.HIGH,
+            FanMode.TURBO,
+        )
 
     @property
     def vertical_vane_modes(self) -> tuple[VanePosition, ...]:
@@ -282,11 +285,34 @@ class Capabilities:
         return modes + (VanePosition.STOP,)
 
     @property
+    def supports_powerful(self) -> bool:
+        """Return whether either mode-specific powerful operation is supported."""
+
+        return self.supports_strong_cool or self.supports_strong_heat
+
+    @property
     def preset_modes(self) -> tuple[PresetMode, ...]:
         """Return public comfort presets supplied by the capability set."""
 
+        return self.preset_modes_for_mode(None)
+
+    def preset_modes_for_mode(
+        self, mode: HvacMode | None
+    ) -> tuple[PresetMode, ...]:
+        """Return presets available in the confirmed running mode."""
+
         modes = [PresetMode.NONE]
-        if self.supports_powerful:
+        supports_boost = (
+            self.supports_powerful
+            if mode is None
+            else (
+                mode == HvacMode.COOL
+                and self.supports_strong_cool
+                or mode == HvacMode.HEAT
+                and self.supports_strong_heat
+            )
+        )
+        if supports_boost:
             modes.append(PresetMode.BOOST)
         if self.supports_sleep:
             modes.append(PresetMode.SLEEP)
@@ -415,7 +441,8 @@ def decode_capabilities(payload: str | bytes | bytearray | memoryview) -> Capabi
         supports_fresh_air=b1[4:6] != "00",
         supports_nanoe=b1[6] == "1",
         supports_moist_cool=b1[7] == "1",
-        supports_powerful=b2[0] == "1" or b2[1] == "1",
+        supports_strong_cool=b2[0] == "1",
+        supports_strong_heat=b2[1] == "1",
         supports_sleep=b2[2] == "1" or b2[3] == "1",
         supports_self_clean=b2[5] == "1",
         supports_illumination=b3[2] == "1",
@@ -949,28 +976,15 @@ def encode_command(
                 _tlv(0xC101, b"\x01"),
             )
         )
-    elif parsed_preset == PresetMode.NONE:
-        properties.extend(
-            (_tlv(0x6F01, b"\x00"), _tlv(0x6E01, b"\x00"), _tlv(0x6D01, b"\x00"))
-        )
-        if temperature_raw is not None:
-            properties.append(_tlv(0xB300, bytes((temperature_raw,))))
-        if parsed_fan is not None:
-            properties.append(_tlv(0xA000, bytes((_FAN_MODE_BYTES[parsed_fan],))))
-        if parsed_vertical is not None:
-            properties.append(
-                _tlv(0xF401, bytes((_VERTICAL_VANE_BYTES[parsed_vertical],)))
+    elif parsed_preset in (None, PresetMode.NONE):
+        if parsed_preset == PresetMode.NONE:
+            properties.extend(
+                (
+                    _tlv(0x6F01, b"\x00"),
+                    _tlv(0x6E01, b"\x00"),
+                    _tlv(0x6D01, b"\x00"),
+                )
             )
-        if parsed_horizontal is not None:
-            properties.append(
-                _tlv(0x0D01, bytes((_HORIZONTAL_VANE_BYTES[parsed_horizontal],)))
-            )
-        if power is not None:
-            properties.append(_tlv(0x8000, bytes((0x30 if power else 0x31,))))
-        if parsed_mode is not None:
-            properties.append(_tlv(0xB000, bytes((_HVAC_MODE_BYTES[parsed_mode],))))
-            properties.append(_tlv(0xC401, b"\x00"))
-    elif parsed_preset is None:
         if temperature_raw is not None:
             properties.append(_tlv(0xB300, bytes((temperature_raw,))))
         if parsed_fan is not None:

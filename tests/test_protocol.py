@@ -90,11 +90,22 @@ class CapabilityTests(unittest.TestCase):
         short_fan = decode_capabilities("2,83,228,46,0,0")
         no_horizontal = decode_capabilities("0,67,228,46,0,0")
 
-        self.assertEqual(
-            short_fan.fan_modes,
-            (FanMode.AUTO, FanMode.LOW, FanMode.MEDIUM, FanMode.HIGH),
-        )
+        # The short-scale bit is evidence-backed, but its public wire mapping is not.
+        self.assertEqual(short_fan.fan_modes, ())
         self.assertEqual(no_horizontal.horizontal_vane_modes, ())
+
+    def test_preserves_mode_specific_powerful_capabilities(self) -> None:
+        cool_only = decode_capabilities("0,83,132,46,0,0")
+        heat_only = decode_capabilities("0,83,68,46,0,0")
+
+        self.assertTrue(cool_only.supports_strong_cool)
+        self.assertFalse(cool_only.supports_strong_heat)
+        self.assertFalse(heat_only.supports_strong_cool)
+        self.assertTrue(heat_only.supports_strong_heat)
+        self.assertIn(PresetMode.BOOST, cool_only.preset_modes_for_mode(HvacMode.COOL))
+        self.assertNotIn(PresetMode.BOOST, cool_only.preset_modes_for_mode(HvacMode.HEAT))
+        self.assertNotIn(PresetMode.BOOST, heat_only.preset_modes_for_mode(HvacMode.COOL))
+        self.assertIn(PresetMode.BOOST, heat_only.preset_modes_for_mode(HvacMode.HEAT))
 
     def test_scales_raw_temperature_using_declared_circle_steps(self) -> None:
         capabilities = decode_capabilities("4,83,228,46,0,0")
@@ -244,11 +255,6 @@ class CommandEncodingTests(unittest.TestCase):
         )
 
         self.assertEqual(frame.hex(), "a01004b300011580000130b0000143c4010100")
-
-    def test_encodes_exact_fan_frame_with_beep(self) -> None:
-        frame = encode_command(CommandIntent(fan=FanMode.LOW), beep=True)
-
-        self.assertEqual(frame.hex(), "a00c03a000013280000130d0000141")
 
     def test_encodes_exact_power_frames_with_beep(self) -> None:
         self.assertEqual(encode_command(CommandIntent(power=True), beep=True).hex(), "a0080280000130d0000141")

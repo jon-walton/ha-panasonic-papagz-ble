@@ -76,7 +76,8 @@ class PAPAGZClimate(CoordinatorEntity[PAPAGZCoordinator], ClimateEntity):
 
         features = ClimateEntityFeature(self._attr_supported_features)
         if self.coordinator.data is not None:
-            features |= ClimateEntityFeature.FAN_MODE
+            if self.coordinator.data.capabilities.fan_modes:
+                features |= ClimateEntityFeature.FAN_MODE
             features |= ClimateEntityFeature.SWING_MODE
             if self.coordinator.data.capabilities.horizontal_vane_modes:
                 features |= ClimateEntityFeature.SWING_HORIZONTAL_MODE
@@ -199,7 +200,10 @@ class PAPAGZClimate(CoordinatorEntity[PAPAGZCoordinator], ClimateEntity):
         if self.coordinator.data is None:
             return []
         return [
-            mode.value for mode in self.coordinator.data.capabilities.preset_modes
+            mode.value
+            for mode in self.coordinator.data.capabilities.preset_modes_for_mode(
+                self.coordinator.data.state.mode
+            )
         ]
 
     @property
@@ -307,19 +311,29 @@ class PAPAGZClimate(CoordinatorEntity[PAPAGZCoordinator], ClimateEntity):
     async def async_set_preset_mode(self, preset_mode: str) -> None:
         """Set a capability-backed comfort preset and wait for A1 readback."""
 
-        if preset_mode not in self.preset_modes:
-            raise ServiceValidationError(f"unsupported preset mode: {preset_mode!r}")
-        preset = PresetMode(preset_mode)
-        state = self.coordinator.data.state if self.coordinator.data else None
-        if preset == PresetMode.BOOST and (
-            state is None
-            or not state.power
-            or state.mode not in (HvacMode.COOL, HvacMode.HEAT)
-        ):
+        try:
+            preset = PresetMode(preset_mode)
+        except ValueError as exc:
             raise ServiceValidationError(
-                "boost requires the air conditioner to be confirmed active in "
-                "Cool or Heat mode"
-            )
+                f"unsupported preset mode: {preset_mode!r}"
+            ) from exc
+        state = self.coordinator.data.state if self.coordinator.data else None
+        if preset == PresetMode.BOOST:
+            if (
+                state is None
+                or not state.power
+                or state.mode not in (HvacMode.COOL, HvacMode.HEAT)
+            ):
+                raise ServiceValidationError(
+                    "boost requires the air conditioner to be confirmed active in "
+                    "Cool or Heat mode"
+                )
+            if preset_mode not in self.preset_modes:
+                raise ServiceValidationError(
+                    f"unsupported preset mode: {preset_mode!r}"
+                )
+        elif preset_mode not in self.preset_modes:
+            raise ServiceValidationError(f"unsupported preset mode: {preset_mode!r}")
         if preset == PresetMode.SLEEP and (
             state is None or state.mode == HvacMode.FAN_ONLY
         ):
