@@ -200,6 +200,9 @@ from custom_components.panasonic_papagz_ble.config_flow import (  # noqa: E402
     PAPAGZOptionsFlow,
 )
 from custom_components.panasonic_papagz_ble.coordinator import PAPAGZCoordinator  # noqa: E402
+from custom_components.panasonic_papagz_ble.diagnostics import (  # noqa: E402
+    async_get_config_entry_diagnostics,
+)
 from custom_components.panasonic_papagz_ble.discovery import async_discover_papagz  # noqa: E402
 from custom_components.panasonic_papagz_ble.button import PAPAGZRescanButton  # noqa: E402
 from custom_components.panasonic_papagz_ble.climate import PAPAGZClimate  # noqa: E402
@@ -345,7 +348,10 @@ class ConfigFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["data"]["category"], "0900")
         self.assertEqual(result["data"]["model"], "CS-Y18KT10N")
         self.assertEqual(result["title"], "Panasonic CS-Y18KT10N (44CC)")
-        self.assertEqual(result["options"], {"beep_on_command": True})
+        self.assertEqual(
+            result["options"],
+            {"beep_on_command": True, "protocol_diagnostics": False},
+        )
 
     async def test_fractional_temperature_capability_is_not_exposed_by_discovery(self) -> None:
         class FractionalCapabilityGatt(DiscoveryGatt):
@@ -446,8 +452,11 @@ class ConfigFlowTests(unittest.IsolatedAsyncioTestCase):
         )
 
         self.assertTrue(migrated)
-        self.assertEqual(entry.options, {"beep_on_command": True})
-        self.assertEqual(entry.version, 2)
+        self.assertEqual(
+            entry.options,
+            {"beep_on_command": True, "protocol_diagnostics": False},
+        )
+        self.assertEqual(entry.version, 3)
         self.assertEqual(len(config_entries.updated), 1)
 
     async def test_options_flow_starts_on_and_saves_edits_without_gatt(self) -> None:
@@ -456,19 +465,26 @@ class ConfigFlowTests(unittest.IsolatedAsyncioTestCase):
 
         form = await flow.async_step_init()
 
-        marker, value = next(iter(form["data_schema"].schema.items()))
-        self.assertEqual(marker.key, "beep_on_command")
-        self.assertTrue(marker.default)
-        self.assertIs(value, bool)
+        fields = {
+            marker.key: (marker.default, value)
+            for marker, value in form["data_schema"].schema.items()
+        }
+        self.assertEqual(fields["beep_on_command"], (True, bool))
+        self.assertEqual(fields["protocol_diagnostics"], (False, bool))
 
-        result = await flow.async_step_init({"beep_on_command": False})
+        result = await flow.async_step_init(
+            {"beep_on_command": False, "protocol_diagnostics": True}
+        )
 
         self.assertEqual(
             result,
             {
                 "type": "create_entry",
                 "title": "",
-                "data": {"beep_on_command": False},
+                "data": {
+                    "beep_on_command": False,
+                    "protocol_diagnostics": True,
+                },
             },
         )
 
@@ -533,6 +549,226 @@ class ConfigFlowTests(unittest.IsolatedAsyncioTestCase):
 
 async def _resolved(value):
     return value
+
+
+class ProtocolDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_disabled_diagnostics_exclude_protocol_snapshots_and_entry_secrets(self) -> None:
+        coordinator = PAPAGZCoordinator(
+            None,
+            "private-ble-address",
+            client=PapagzClient(
+                address="private-ble-address",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(
+                    DiscoveryGatt((B1, A1))
+                ),
+                indication_timeout=0.01,
+            ),
+        )
+        await coordinator.async_refresh()
+        entry = SimpleNamespace(
+            entry_id="entry-one",
+            unique_id="B812DAFA44CC_0900_CS-Y18KT10N",
+            data={
+                "address": "private-ble-address",
+                "dev_id": "B812DAFA44CC_0900_CS-Y18KT10N",
+                "deployment_secret": "do-not-export-this",
+            },
+            options={"protocol_diagnostics": False},
+        )
+        hass = SimpleNamespace(
+            data={"panasonic_papagz_ble": {"entry-one": coordinator}},
+            config={"unrelated_secret": "also-do-not-export-this"},
+        )
+
+        result = await async_get_config_entry_diagnostics(hass, entry)
+
+        self.assertEqual(
+            result,
+            {"protocol_diagnostics": {"enabled": False}},
+        )
+        serialized = json.dumps(result)
+        self.assertNotIn("B812DAFA44CC", serialized)
+        self.assertNotIn("private-ble-address", serialized)
+        self.assertNotIn("do-not-export-this", serialized)
+        self.assertNotIn("also-do-not-export-this", serialized)
+
+    async def test_enabled_diagnostics_include_latest_protocol_snapshot_and_confirmation(self) -> None:
+        transports = iter(
+            (
+                DiscoveryGatt((B1, A1_OFF)),
+                ControlGatt(initial_state=A1_OFF, confirmations=(A1,)),
+            )
+        )
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(next(transports)),
+                indication_timeout=0.01,
+            ),
+            protocol_diagnostics_enabled=True,
+        )
+        await coordinator.async_refresh()
+        await PAPAGZClimate(coordinator).async_turn_on()
+        entry = SimpleNamespace(
+            entry_id="entry-one",
+            options={"protocol_diagnostics": True},
+            data={"deployment_secret": "do-not-export-this"},
+        )
+        hass = SimpleNamespace(
+            data={"panasonic_papagz_ble": {"entry-one": coordinator}}
+        )
+
+        result = await async_get_config_entry_diagnostics(hass, entry)
+
+        protocol = result["protocol_diagnostics"]
+        self.assertTrue(protocol["enabled"])
+        self.assertIn("device-identifying", protocol["warning"])
+        self.assertEqual(
+            protocol["latest_capabilities"]["values"], [0, 83, 228, 46, 0, 0]
+        )
+        self.assertEqual(protocol["parsed_confirmed_state"]["mode"], "heat")
+        self.assertTrue(protocol["parsed_confirmed_state"]["power"])
+        self.assertEqual(protocol["known_epcs"]["8000"], "30")
+        self.assertEqual(protocol["known_epcs"]["F201"], "2000")
+        self.assertEqual(protocol["unknown_epcs"], {})
+        self.assertEqual(
+            protocol["command_confirmation"],
+            {
+                "status": "confirmed",
+                "write_attempted": True,
+                "expected": {"power": True},
+            },
+        )
+        serialized = json.dumps(result)
+        self.assertNotIn("do-not-export-this", serialized)
+        self.assertNotIn("B812DAFA44CC", serialized)
+        self.assertNotIn("address-one", serialized)
+
+    async def test_diagnostics_track_unconfirmed_then_later_poll_confirmation(self) -> None:
+        transports = iter(
+            (
+                DiscoveryGatt((B1, A1_OFF)),
+                ControlGatt(initial_state=A1_OFF, confirmations=(A1_OFF,)),
+                DiscoveryGatt((B1, A1)),
+            )
+        )
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(next(transports)),
+                indication_timeout=0.01,
+            ),
+            protocol_diagnostics_enabled=True,
+        )
+        await coordinator.async_refresh()
+        entity = PAPAGZClimate(coordinator)
+        entry = SimpleNamespace(
+            entry_id="entry-one", options={"protocol_diagnostics": True}
+        )
+        hass = SimpleNamespace(
+            data={"panasonic_papagz_ble": {"entry-one": coordinator}}
+        )
+
+        with self.assertRaises(HomeAssistantError):
+            await entity.async_turn_on()
+        result = await async_get_config_entry_diagnostics(hass, entry)
+        self.assertEqual(
+            result["protocol_diagnostics"]["command_confirmation"]["status"],
+            "unconfirmed",
+        )
+
+        await coordinator.async_refresh()
+        result = await async_get_config_entry_diagnostics(hass, entry)
+        self.assertEqual(
+            result["protocol_diagnostics"]["command_confirmation"]["status"],
+            "confirmed_by_later_poll",
+        )
+
+    async def test_enabled_diagnostics_keep_unknown_epcs_separate_without_entities(self) -> None:
+        unknown_tlv = bytes.fromhex("fefe02abcd")
+        body = A1[3:] + unknown_tlv
+        frame_with_unknown = bytes((0xA1, len(body), A1[2] + 1)) + body
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(
+                    DiscoveryGatt((B1, frame_with_unknown))
+                ),
+                indication_timeout=0.01,
+            ),
+            protocol_diagnostics_enabled=True,
+        )
+        await coordinator.async_refresh()
+        entry = SimpleNamespace(
+            entry_id="entry-one", options={"protocol_diagnostics": True}
+        )
+        hass = SimpleNamespace(
+            data={"panasonic_papagz_ble": {"entry-one": coordinator}}
+        )
+
+        result = await async_get_config_entry_diagnostics(hass, entry)
+
+        protocol = result["protocol_diagnostics"]
+        self.assertNotIn("FEFE", protocol["known_epcs"])
+        self.assertEqual(protocol["unknown_epcs"], {"FEFE": "ABCD"})
+        self.assertNotIn("entities", protocol)
+
+    async def test_novel_epc_values_are_debug_logged_once_only_while_option_is_enabled(self) -> None:
+        changed = A1.replace(bytes.fromhex("c1010100"), bytes.fromhex("c1010101"))
+        changed_again = changed.replace(
+            bytes.fromhex("c1010101"), bytes.fromhex("c1010102")
+        )
+        transports = iter(
+            (
+                DiscoveryGatt((B1, A1)),
+                DiscoveryGatt((B1, A1)),
+                DiscoveryGatt((B1, changed)),
+                DiscoveryGatt((B1, changed_again)),
+                DiscoveryGatt((B1, changed_again)),
+            )
+        )
+        enabled = True
+        coordinator = PAPAGZCoordinator(
+            None,
+            "private-ble-address",
+            client=PapagzClient(
+                address="private-ble-address",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(next(transports)),
+                indication_timeout=0.01,
+            ),
+            protocol_diagnostics_enabled=lambda: enabled,
+        )
+
+        with patch(
+            "custom_components.panasonic_papagz_ble.coordinator._LOGGER.debug"
+        ) as debug:
+            await coordinator.async_refresh()
+            initial_count = debug.call_count
+            await coordinator.async_refresh()
+            self.assertEqual(debug.call_count, initial_count)
+            await coordinator.async_refresh()
+            self.assertEqual(debug.call_count, initial_count + 1)
+            enabled = False
+            await coordinator.async_refresh()
+            self.assertEqual(debug.call_count, initial_count + 1)
+            enabled = True
+            await coordinator.async_refresh()
+            self.assertEqual(debug.call_count, initial_count + 2)
+
+        messages = " ".join(str(call) for call in debug.call_args_list)
+        self.assertIn("novel EPC", messages)
+        self.assertNotIn("private-ble-address", messages)
 
 
 class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
@@ -659,7 +895,7 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
             calls_before_edit = connector_calls
             options_flow = PAPAGZConfigFlow.async_get_options_flow(first_entry)
             options_result = await options_flow.async_step_init(
-                {"beep_on_command": False}
+                {"beep_on_command": False, "protocol_diagnostics": True}
             )
             first_entry.options = options_result["data"]
 
@@ -1770,6 +2006,17 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             translation["options"]["step"]["init"]["data"]["beep_on_command"],
             friendly_label,
+        )
+        diagnostics_label = "Enable protocol diagnostics"
+        self.assertEqual(
+            strings["options"]["step"]["init"]["data"]["protocol_diagnostics"],
+            diagnostics_label,
+        )
+        self.assertEqual(
+            translation["options"]["step"]["init"]["data"][
+                "protocol_diagnostics"
+            ],
+            diagnostics_label,
         )
 
 
