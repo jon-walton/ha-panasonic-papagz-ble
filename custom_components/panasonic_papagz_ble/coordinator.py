@@ -22,12 +22,9 @@ from .const import DEFAULT_BEEP_ON_COMMAND, DOMAIN
 from .discovery import async_discover_papagz
 from .protocol import (
     CommandIntent,
-    FanMode,
-    HvacMode,
     Identity,
-    PresetMode,
     ProtocolError,
-    encode_command,
+    plan_command,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -303,93 +300,11 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
                         raise CommandValidationError(
                             "confirmed state is not available yet"
                         )
-                    if patch.nanoe is not None and not (
-                        confirmed_snapshot.capabilities.supports_nanoe
-                    ):
-                        raise CommandValidationError("nanoeX is not supported")
-                    if patch.illumination is not None and not (
-                        confirmed_snapshot.capabilities.supports_illumination
-                    ):
-                        raise CommandValidationError(
-                            "panel illumination is not supported"
-                        )
-                    if patch.aux_heat is not None:
-                        if not confirmed_snapshot.capabilities.supports_aux_heat:
-                            raise CommandValidationError(
-                                "Auxiliary Heat is not supported"
-                            )
-                        ordinary_nanoe_exit = any(
-                            (
-                                patch.mode is not None,
-                                patch.target_temperature is not None,
-                                patch.fan is not None,
-                                patch.preset is not None,
-                            )
-                        )
-                        requested_mode = patch.mode or confirmed_snapshot.state.mode
-                        if patch.preset == PresetMode.MOIST_COOL:
-                            requested_mode = HvacMode.COOL
-                        if (
-                            patch.nanoe is not None
-                            and not ordinary_nanoe_exit
-                            and (
-                                confirmed_snapshot.state.alone_nanoe
-                                or not confirmed_snapshot.state.power
-                            )
-                        ):
-                            requested_mode = HvacMode.FAN_ONLY
-                        if (
-                            not confirmed_snapshot.state.power
-                            or requested_mode != HvacMode.HEAT
-                        ):
-                            raise CommandValidationError(
-                                "Auxiliary Heat requires confirmed Heat mode with power on"
-                            )
-                    if patch.preset == PresetMode.BOOST and (
-                        not confirmed_snapshot.state.power
-                        or confirmed_snapshot.state.mode
-                        not in (HvacMode.COOL, HvacMode.HEAT)
-                    ):
-                        raise CommandValidationError(
-                            "boost requires the air conditioner to be confirmed active "
-                            "in Cool or Heat mode"
-                        )
-                    if patch.preset is not None and patch.preset not in (
-                        confirmed_snapshot.capabilities.preset_modes_for_mode(
-                            confirmed_snapshot.state.mode
-                        )
-                    ):
-                        raise CommandValidationError(
-                            f"unsupported preset mode: {patch.preset.value!r}"
-                        )
-                    if (
-                        patch.preset == PresetMode.SLEEP
-                        and confirmed_snapshot.state.mode == HvacMode.FAN_ONLY
-                    ):
-                        raise CommandValidationError(
-                            "sleep is not supported in fan-only operation"
-                        )
-                    if (
-                        patch.target_temperature is not None
-                        and (patch.mode or confirmed_snapshot.state.mode)
-                        == HvacMode.FAN_ONLY
-                    ):
-                        raise CommandValidationError(
-                            "target temperature is not available in fan-only mode"
-                        )
                     try:
-                        frame = encode_command(
+                        planned = plan_command(
                             patch,
-                            confirmed_power=confirmed_snapshot.state.power,
-                            confirmed_mode=confirmed_snapshot.state.mode,
-                            confirmed_target_temperature=(
-                                confirmed_snapshot.state.target_temperature
-                            ),
-                            confirmed_nanoe=confirmed_snapshot.state.nanoe,
-                            confirmed_alone_nanoe=(
-                                confirmed_snapshot.state.alone_nanoe
-                            ),
-                            confirmed_aux_heat=confirmed_snapshot.state.aux_heat,
+                            confirmed_state=confirmed_snapshot.state,
+                            capabilities=confirmed_snapshot.capabilities,
                             beep=(
                                 self._beep_on_command()
                                 if callable(self._beep_on_command)
@@ -403,126 +318,8 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
                             write_attempted=False,
                         )
                         raise CommandValidationError(str(exc)) from exc
-                    expected_mode = patch.mode
-                    expected_temperature = (
-                        int(patch.target_temperature)
-                        if patch.target_temperature is not None
-                        else None
-                    )
-                    expected_fan = patch.fan
-                    expected_illumination = patch.illumination
-                    expected_nanoe = patch.nanoe
-                    expected_alone_nanoe = (
-                        False
-                        if patch.mode is not None or patch.preset is not None
-                        else None
-                    )
-                    if patch.mode == HvacMode.FAN_ONLY and expected_nanoe is None:
-                        expected_nanoe = confirmed_snapshot.state.nanoe
-                    expected_power = patch.power
-                    if patch.nanoe is not None:
-                        ordinary_nanoe_exit = any(
-                            (
-                                patch.mode is not None,
-                                patch.target_temperature is not None,
-                                patch.fan is not None,
-                                patch.preset is not None,
-                            )
-                        )
-                        standalone_request = (
-                            not ordinary_nanoe_exit
-                            and not confirmed_snapshot.state.power
-                            and bool(
-                                patch.nanoe or confirmed_snapshot.state.alone_nanoe
-                            )
-                        )
-                        if standalone_request:
-                            expected_power = bool(patch.nanoe)
-                            expected_mode = HvacMode.FAN_ONLY
-                            expected_nanoe = True
-                            expected_alone_nanoe = True
-                        else:
-                            expected_power = True
-                            expected_mode = patch.mode or confirmed_snapshot.state.mode
-                            if patch.target_temperature is None:
-                                expected_temperature = int(
-                                    confirmed_snapshot.state.target_temperature
-                                )
-                            expected_alone_nanoe = False
-                    resulting_power = expected_power
-                    if patch.mode is not None:
-                        resulting_power = True
-                    if (
-                        resulting_power
-                        and expected_mode == HvacMode.FAN_ONLY
-                        and expected_nanoe
-                    ):
-                        expected_power = True
-                        expected_alone_nanoe = True
-                    if patch.preset == PresetMode.BOOST:
-                        expected_mode = patch.mode or confirmed_snapshot.state.mode
-                        expected_temperature = int(
-                            patch.target_temperature
-                            if patch.target_temperature is not None
-                            else confirmed_snapshot.state.target_temperature
-                        )
-                    elif patch.preset == PresetMode.MOIST_COOL:
-                        expected_mode = HvacMode.COOL
-                        expected_temperature = int(
-                            patch.target_temperature
-                            if patch.target_temperature is not None
-                            else confirmed_snapshot.state.target_temperature
-                        )
-                    elif patch.preset == PresetMode.SLEEP:
-                        expected_mode = patch.mode or confirmed_snapshot.state.mode
-                        expected_temperature = int(
-                            patch.target_temperature
-                            if patch.target_temperature is not None
-                            else confirmed_snapshot.state.target_temperature
-                        )
-                        expected_fan = patch.fan or FanMode.QUIET
-                        expected_illumination = False
-                    elif patch.preset == PresetMode.NONE:
-                        expected_mode = patch.mode or confirmed_snapshot.state.mode
-                        expected_temperature = int(
-                            patch.target_temperature
-                            if patch.target_temperature is not None
-                            else confirmed_snapshot.state.target_temperature
-                        )
-                    if patch.aux_heat is not None:
-                        expected_mode = patch.mode or confirmed_snapshot.state.mode
-                    if expected_power is None and (
-                        patch.preset == PresetMode.NONE
-                        or patch.vertical_vane is not None
-                        or patch.horizontal_vane is not None
-                        or patch.illumination is not None
-                        or patch.aux_heat is not None
-                    ):
-                        expected_power = confirmed_snapshot.state.power
-                    expected_aux_heat = patch.aux_heat
-                    resulting_mode = patch.mode or confirmed_snapshot.state.mode
-                    if patch.preset == PresetMode.MOIST_COOL:
-                        resulting_mode = HvacMode.COOL
-                    if (
-                        expected_aux_heat is None
-                        and resulting_mode == HvacMode.HEAT
-                        and patch.preset
-                        not in (PresetMode.BOOST, PresetMode.MOIST_COOL)
-                    ):
-                        expected_aux_heat = confirmed_snapshot.state.aux_heat
-                    expected_intent = CommandIntent(
-                        power=expected_power,
-                        mode=expected_mode,
-                        target_temperature=expected_temperature,
-                        fan=expected_fan,
-                        vertical_vane=patch.vertical_vane,
-                        horizontal_vane=patch.horizontal_vane,
-                        preset=patch.preset,
-                        nanoe=expected_nanoe,
-                        alone_nanoe=expected_alone_nanoe,
-                        illumination=expected_illumination,
-                        aux_heat=expected_aux_heat,
-                    )
+                    frame = planned.frame
+                    expected_intent = planned.expected
                     try:
                         state = await self.client.async_write_command(
                             frame,

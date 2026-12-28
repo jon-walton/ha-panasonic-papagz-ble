@@ -139,19 +139,11 @@ class PAPAGZAuxHeatSwitch(PAPAGZFeatureSwitch):
         return state.aux_heat
 
     async def async_turn_on(self, **_kwargs: Any) -> None:
-        """Enable Auxiliary Heat in confirmed Heat mode."""
+        """Enable Auxiliary Heat; Heat mode is validated after coalescing."""
 
-        if not self.available:
-            raise ServiceValidationError(
-                "Auxiliary Heat is only available in confirmed Heat mode"
-            )
         await self._async_write(CommandIntent(aux_heat=True))
 
     async def async_turn_off(self, **_kwargs: Any) -> None:
-        """Disable Auxiliary Heat in confirmed Heat mode."""
+        """Disable Auxiliary Heat; Heat mode is validated after coalescing."""
 
-        if not self.available:
-            raise ServiceValidationError(
-                "Auxiliary Heat is only available in confirmed Heat mode"
-            )
         await self._async_write(CommandIntent(aux_heat=False))

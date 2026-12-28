@@ -142,23 +142,29 @@ class CommandIntent:
                     or self.preset == PresetMode.NONE
                     else None
                 ),
-                nanoe=nanoe if nanoe is not None else self.nanoe,
-                alone_nanoe=(
-                    alone_nanoe if alone_nanoe is not None else self.alone_nanoe
-                ),
+                nanoe=nanoe,
+                alone_nanoe=alone_nanoe,
                 illumination=(
                     illumination if illumination is not None else self.illumination
                 ),
-                aux_heat=aux_heat if aux_heat is not None else self.aux_heat,
+                aux_heat=aux_heat,
             )
         active_fields = (
             mode is not None
             or target_temperature is not None
-            or fan is not None
-            or preset not in (None, PresetMode.NONE)
+            or preset in (PresetMode.SLEEP, PresetMode.MOIST_COOL)
+        )
+        next_power = (
+            True
+            if active_fields
+            else power
+            if power is not None
+            else None
+            if self.power is False and nanoe is True
+            else self.power
         )
         return CommandIntent(
-            power=True if active_fields else self.power if power is None else power,
+            power=next_power,
             mode=mode if mode is not None else self.mode,
             target_temperature=(
                 target_temperature
@@ -215,6 +221,14 @@ class CommandIntent:
             )
             and (self.aux_heat is None or state.aux_heat == self.aux_heat)
         )
+
+
+@dataclass(frozen=True)
+class PlannedCommand:
+    """Validated outgoing command frame paired with its expected readback."""
+
+    frame: bytes
+    expected: CommandIntent
 
 
 @dataclass(frozen=True)
@@ -1024,6 +1038,19 @@ def encode_command(
                 _tlv(0xC101, b"\x01"),
             )
         )
+        if parsed_mode is not None:
+            properties.append(_tlv(0xB000, bytes((_HVAC_MODE_BYTES[parsed_mode],))))
+            if parsed_mode == HvacMode.HEAT:
+                if confirmed_aux_heat is None:
+                    raise ProtocolError(
+                        "Heat mode requires confirmed Auxiliary Heat state"
+                    )
+                properties.append(
+                    _tlv(0x6C01, b"\x01" if confirmed_aux_heat else b"\x00")
+                )
+            properties.append(_tlv(0xC401, b"\x00"))
+        if temperature_raw is not None:
+            properties.append(_tlv(0xB300, bytes((temperature_raw,))))
     elif parsed_preset in (None, PresetMode.NONE):
         if parsed_preset == PresetMode.NONE:
             properties.extend(
@@ -1068,7 +1095,7 @@ def encode_command(
             properties.append(_tlv(0xC401, b"\x00"))
 
         if (
-            intent.power is True
+            power is True
             and parsed_mode is None
             and parsed_preset is None
             and confirmed_power is False
@@ -1128,6 +1155,8 @@ def encode_command(
         _set_tlv(properties, 0x6C01, b"\x01" if intent.aux_heat else b"\x00")
 
     if parsed_preset not in (None, PresetMode.NONE):
+        if parsed_fan is not None and parsed_preset != PresetMode.SLEEP:
+            properties.append(_tlv(0xA000, bytes((_FAN_MODE_BYTES[parsed_fan],))))
         if parsed_vertical is not None:
             properties.append(
                 _tlv(0xF401, bytes((_VERTICAL_VANE_BYTES[parsed_vertical],)))
@@ -1147,6 +1176,232 @@ def encode_command(
     if len(payload) > 0xFF:
         raise ProtocolError(f"command payload is too long: {len(payload)} bytes")
     return bytes((0xA0, len(payload), len(properties))) + payload
+
+
+def plan_command(
+    intent: CommandIntent,
+    *,
+    confirmed_state: ConfirmedState,
+    capabilities: Capabilities,
+    beep: bool = False,
+) -> PlannedCommand:
+    """Validate intent against capabilities and confirmed state, returning frame + expected readback."""
+
+    if intent.nanoe is not None and not capabilities.supports_nanoe:
+        raise ProtocolError("nanoeX is not supported")
+    if intent.illumination is not None and not capabilities.supports_illumination:
+        raise ProtocolError("panel illumination is not supported")
+    if intent.aux_heat is not None and not capabilities.supports_aux_heat:
+        raise ProtocolError("Auxiliary Heat is not supported")
+    if intent.fan is not None and intent.fan not in capabilities.fan_modes:
+        raise ProtocolError(f"unsupported fan mode: {intent.fan!r}")
+    if (
+        intent.vertical_vane is not None
+        and intent.vertical_vane not in capabilities.vertical_vane_modes
+    ):
+        raise ProtocolError(
+            f"unsupported vertical swing mode: {intent.vertical_vane!r}"
+        )
+    if (
+        intent.horizontal_vane is not None
+        and intent.horizontal_vane not in capabilities.horizontal_vane_modes
+    ):
+        raise ProtocolError(
+            f"unsupported horizontal swing mode: {intent.horizontal_vane!r}"
+        )
+
+    ordinary_nanoe_exit = any(
+        (
+            intent.mode is not None,
+            intent.target_temperature is not None,
+            intent.fan is not None,
+            intent.preset is not None,
+        )
+    )
+    effective_mode = intent.mode or confirmed_state.mode
+    if intent.preset == PresetMode.MOIST_COOL:
+        effective_mode = HvacMode.COOL
+    elif (
+        intent.nanoe is not None
+        and not ordinary_nanoe_exit
+        and (confirmed_state.alone_nanoe or not confirmed_state.power)
+    ):
+        effective_mode = HvacMode.FAN_ONLY
+
+    if intent.power is not None:
+        effective_power = intent.power
+    elif (
+        intent.mode is not None
+        or intent.target_temperature is not None
+        or intent.preset in (PresetMode.SLEEP, PresetMode.MOIST_COOL)
+        or (intent.nanoe is True)
+    ):
+        effective_power = True
+    else:
+        effective_power = confirmed_state.power
+
+    if intent.fan is not None and not effective_power:
+        raise ProtocolError(
+            "fan changes while the air conditioner is confirmed off are not supported"
+        )
+    if intent.aux_heat is not None and (
+        not effective_power or effective_mode != HvacMode.HEAT
+    ):
+        raise ProtocolError(
+            "Auxiliary Heat requires confirmed Heat mode with power on"
+        )
+    if intent.preset == PresetMode.BOOST and (
+        not effective_power
+        or effective_mode not in (HvacMode.COOL, HvacMode.HEAT)
+    ):
+        raise ProtocolError(
+            "boost requires the air conditioner to be confirmed active "
+            "in Cool or Heat mode"
+        )
+    if intent.preset is not None and intent.preset not in (
+        capabilities.preset_modes_for_mode(effective_mode)
+    ):
+        raise ProtocolError(f"unsupported preset mode: {intent.preset.value!r}")
+    if intent.preset == PresetMode.SLEEP and effective_mode == HvacMode.FAN_ONLY:
+        raise ProtocolError("sleep is not supported in fan-only operation")
+    if intent.target_temperature is not None and effective_mode == HvacMode.FAN_ONLY:
+        raise ProtocolError("target temperature is not available in fan-only mode")
+
+    frame = encode_command(
+        intent,
+        confirmed_power=confirmed_state.power,
+        confirmed_mode=confirmed_state.mode,
+        confirmed_target_temperature=confirmed_state.target_temperature,
+        confirmed_nanoe=confirmed_state.nanoe,
+        confirmed_alone_nanoe=confirmed_state.alone_nanoe,
+        confirmed_aux_heat=confirmed_state.aux_heat,
+        beep=beep,
+    )
+
+    expected_mode = intent.mode
+    expected_temperature = (
+        int(intent.target_temperature)
+        if intent.target_temperature is not None
+        else None
+    )
+    expected_fan = intent.fan
+    expected_illumination = intent.illumination
+    expected_nanoe = intent.nanoe
+    expected_alone_nanoe = (
+        False if intent.mode is not None or intent.preset is not None else None
+    )
+    if intent.mode == HvacMode.FAN_ONLY and expected_nanoe is None:
+        expected_nanoe = confirmed_state.nanoe
+    expected_power = intent.power
+    if intent.nanoe is not None:
+        ordinary_nanoe_exit = any(
+            (
+                intent.mode is not None,
+                intent.target_temperature is not None,
+                intent.fan is not None,
+                intent.preset is not None,
+            )
+        )
+        standalone_request = (
+            not ordinary_nanoe_exit
+            and intent.power is None
+            and not confirmed_state.power
+            and bool(intent.nanoe or confirmed_state.alone_nanoe)
+        )
+        if standalone_request:
+            expected_power = bool(intent.nanoe)
+            expected_mode = HvacMode.FAN_ONLY
+            expected_nanoe = True
+            expected_alone_nanoe = True
+        else:
+            expected_power = True
+            expected_mode = intent.mode or confirmed_state.mode
+            expected_alone_nanoe = False
+
+    if intent.preset == PresetMode.BOOST:
+        expected_mode = intent.mode or confirmed_state.mode
+        expected_temperature = int(
+            intent.target_temperature
+            if intent.target_temperature is not None
+            else confirmed_state.target_temperature
+        )
+    elif intent.preset == PresetMode.MOIST_COOL:
+        expected_mode = HvacMode.COOL
+        expected_temperature = int(
+            intent.target_temperature
+            if intent.target_temperature is not None
+            else confirmed_state.target_temperature
+        )
+    elif intent.preset == PresetMode.SLEEP:
+        expected_mode = intent.mode or confirmed_state.mode
+        expected_temperature = int(
+            intent.target_temperature
+            if intent.target_temperature is not None
+            else confirmed_state.target_temperature
+        )
+        expected_fan = intent.fan or FanMode.QUIET
+        expected_illumination = False
+    elif intent.preset == PresetMode.NONE:
+        expected_mode = intent.mode or confirmed_state.mode
+        expected_temperature = int(
+            intent.target_temperature
+            if intent.target_temperature is not None
+            else confirmed_state.target_temperature
+        )
+    if intent.aux_heat is not None:
+        expected_mode = intent.mode or confirmed_state.mode
+    if expected_power is None and (
+        intent.preset == PresetMode.NONE
+        or intent.vertical_vane is not None
+        or intent.horizontal_vane is not None
+        or intent.illumination is not None
+        or intent.aux_heat is not None
+    ):
+        expected_power = confirmed_state.power
+    if expected_power is None and (
+        intent.mode is not None
+        or intent.target_temperature is not None
+        or intent.fan is not None
+        or intent.preset not in (None, PresetMode.NONE)
+    ):
+        expected_power = True
+    resulting_power = expected_power
+    if intent.mode is not None:
+        resulting_power = True
+    if (
+        resulting_power
+        and expected_mode == HvacMode.FAN_ONLY
+        and expected_nanoe
+    ):
+        expected_power = True
+        expected_alone_nanoe = True
+    expected_aux_heat = intent.aux_heat
+    resulting_mode = intent.mode or confirmed_state.mode
+    if intent.preset == PresetMode.MOIST_COOL:
+        resulting_mode = HvacMode.COOL
+    if (
+        expected_aux_heat is None
+        and resulting_mode == HvacMode.HEAT
+        and intent.preset not in (PresetMode.BOOST, PresetMode.MOIST_COOL)
+    ):
+        expected_aux_heat = confirmed_state.aux_heat
+
+    return PlannedCommand(
+        frame=frame,
+        expected=CommandIntent(
+            power=expected_power,
+            mode=expected_mode,
+            target_temperature=expected_temperature,
+            fan=expected_fan,
+            vertical_vane=intent.vertical_vane,
+            horizontal_vane=intent.horizontal_vane,
+            preset=intent.preset,
+            nanoe=expected_nanoe,
+            alone_nanoe=expected_alone_nanoe,
+            illumination=expected_illumination,
+            aux_heat=expected_aux_heat,
+        ),
+    )
 
 
 def decode_identity(frame: bytes | bytearray | memoryview) -> Identity:

@@ -281,6 +281,10 @@ from custom_components.panasonic_papagz_ble.diagnostics import (  # noqa: E402
 from custom_components.panasonic_papagz_ble.discovery import async_discover_papagz  # noqa: E402
 from custom_components.panasonic_papagz_ble.button import PAPAGZRescanButton  # noqa: E402
 from custom_components.panasonic_papagz_ble.climate import PAPAGZClimate  # noqa: E402
+from custom_components.panasonic_papagz_ble.switch import (  # noqa: E402
+    PAPAGZAuxHeatSwitch,
+    PAPAGZNanoeSwitch,
+)
 from custom_components.panasonic_papagz_ble.binary_sensor import (  # noqa: E402
     PAPAGZFaultBinarySensor,
 )
@@ -3898,6 +3902,298 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
             ],
             diagnostics_label,
         )
+
+    async def test_coalesced_transitions_do_not_reject_against_pre_coalesce_state(
+        self,
+    ) -> None:
+        # 1. turn_on + set_fan_mode("high") from confirmed OFF
+        off_cool = A1_OFF.replace(
+            bytes.fromhex("b0000143"), bytes.fromhex("b0000142")
+        )
+        fan_confirm = A1.replace(
+            bytes.fromhex("b0000143"), bytes.fromhex("b0000142")
+        ).replace(bytes.fromhex("a0000141"), bytes.fromhex("a0000136"))
+        transport_fan = ControlGatt(
+            initial_state=off_cool, confirmations=(fan_confirm,)
+        )
+        coordinator_fan = PAPAGZCoordinator(
+            SimpleNamespace(),
+            "address-one",
+            command_coalesce_delay=0.02,
+            beep_on_command=False,
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(transport_fan),
+                indication_timeout=0.01,
+            ),
+        )
+        await coordinator_fan.async_refresh()
+        climate_fan = PAPAGZClimate(coordinator_fan)
+        await asyncio.gather(
+            climate_fan.async_turn_on(),
+            climate_fan.async_set_fan_mode("high"),
+        )
+        self.assertEqual(
+            transport_fan.writes[0][1],
+            bytes.fromhex("a00802a000013680000130"),
+        )
+        self.assertTrue(coordinator_fan.data.state.power)
+        self.assertEqual(coordinator_fan.data.state.fan, FanMode.HIGH)
+
+        # 2. set_hvac_mode(HEAT) + aux_heat.turn_on from confirmed OFF Cool
+        aux_confirm = A1.replace(
+            bytes.fromhex("6c010100"), bytes.fromhex("6c010101")
+        )
+        transport_aux = ControlGatt(
+            initial_state=off_cool, confirmations=(aux_confirm,)
+        )
+        coordinator_aux = PAPAGZCoordinator(
+            SimpleNamespace(),
+            "address-one",
+            command_coalesce_delay=0.02,
+            beep_on_command=False,
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(transport_aux),
+                indication_timeout=0.01,
+            ),
+        )
+        await coordinator_aux.async_refresh()
+        climate_aux = PAPAGZClimate(coordinator_aux)
+        aux_switch = PAPAGZAuxHeatSwitch(coordinator_aux)
+        await asyncio.gather(
+            climate_aux.async_set_hvac_mode(HVACMode.HEAT),
+            aux_switch.async_turn_on(),
+        )
+        self.assertEqual(
+            transport_aux.writes[0][1],
+            bytes.fromhex("a01405b300011380000130b00001436c010101c4010100"),
+        )
+        self.assertTrue(coordinator_aux.data.state.aux_heat)
+
+        # 3. set_hvac_mode(COOL) + set_preset_mode("boost") from confirmed OFF Fan
+        off_fan = A1_OFF.replace(
+            bytes.fromhex("b0000143"), bytes.fromhex("b0000145")
+        )
+        boost_confirm = A1.replace(
+            bytes.fromhex("b0000143"), bytes.fromhex("b0000142")
+        ).replace(bytes.fromhex("6f010100"), bytes.fromhex("6f010101"))
+        transport_boost = ControlGatt(
+            initial_state=off_fan, confirmations=(boost_confirm,)
+        )
+        coordinator_boost = PAPAGZCoordinator(
+            SimpleNamespace(),
+            "address-one",
+            command_coalesce_delay=0.02,
+            beep_on_command=False,
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(transport_boost),
+                indication_timeout=0.01,
+            ),
+        )
+        await coordinator_boost.async_refresh()
+        climate_boost = PAPAGZClimate(coordinator_boost)
+        await asyncio.gather(
+            climate_boost.async_set_hvac_mode(HVACMode.COOL),
+            climate_boost.async_set_preset_mode("boost"),
+        )
+        self.assertEqual(
+            transport_boost.writes[0][1],
+            bytes.fromhex(
+                "a02008"
+                "b0000142b30001136c010100c4010100"
+                "6f0101016e0101006d01010080000130"
+            ),
+        )
+        self.assertEqual(coordinator_boost.data.state.preset_mode, PresetMode.BOOST)
+
+        # 4. Post-coalesce rejections (Sleep + Fan-only, turn_off + aux_heat)
+        on_cool = A1.replace(
+            bytes.fromhex("b0000143"), bytes.fromhex("b0000142")
+        )
+        transport_invalid = ControlGatt(initial_state=on_cool, confirmations=())
+        coordinator_invalid = PAPAGZCoordinator(
+            SimpleNamespace(),
+            "address-one",
+            command_coalesce_delay=0.02,
+            beep_on_command=False,
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(transport_invalid),
+                indication_timeout=0.01,
+            ),
+        )
+        await coordinator_invalid.async_refresh()
+        climate_invalid = PAPAGZClimate(coordinator_invalid)
+        with self.assertRaisesRegex(ServiceValidationError, "fan-only"):
+            await asyncio.gather(
+                climate_invalid.async_set_hvac_mode(HVACMode.FAN_ONLY),
+                climate_invalid.async_set_preset_mode("sleep"),
+            )
+        self.assertEqual(transport_invalid.writes, [])
+
+    async def test_coalesced_compounds_confirm_without_split_brain_at_fake_gatt_seam(
+        self,
+    ) -> None:
+        # 1. turn_on + nanoeX in confirmed OFF Cool (previously misclassified as standalone Fan)
+        off_cool = A1_OFF.replace(
+            bytes.fromhex("b0000143"), bytes.fromhex("b0000142")
+        )
+        nanoe_confirm = (
+            A1.replace(bytes.fromhex("b0000143"), bytes.fromhex("b0000142"))
+            .replace(bytes.fromhex("f201020000"), bytes.fromhex("f201022000"))
+        )
+        transport_nanoe = ControlGatt(
+            initial_state=off_cool, confirmations=(nanoe_confirm,)
+        )
+        coordinator_nanoe = PAPAGZCoordinator(
+            SimpleNamespace(),
+            "address-one",
+            command_coalesce_delay=0.02,
+            beep_on_command=False,
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(transport_nanoe),
+                indication_timeout=0.01,
+            ),
+        )
+        await coordinator_nanoe.async_refresh()
+        await asyncio.gather(
+            PAPAGZClimate(coordinator_nanoe).async_turn_on(),
+            PAPAGZNanoeSwitch(coordinator_nanoe).async_turn_on(),
+        )
+        self.assertEqual(
+            transport_nanoe.writes[0][1],
+            bytes.fromhex("a0110480000130b0000142f201022000c4010100"),
+        )
+        self.assertTrue(coordinator_nanoe.data.state.power)
+        self.assertEqual(coordinator_nanoe.data.state.mode, HvacMode.COOL)
+        self.assertTrue(coordinator_nanoe.data.state.nanoe)
+        self.assertFalse(coordinator_nanoe.data.state.alone_nanoe)
+
+        # 2. Sleep + mode + target temperature
+        on_cool = A1.replace(
+            bytes.fromhex("b0000143"), bytes.fromhex("b0000142")
+        )
+        sleep_confirm = (
+            A1.replace(bytes.fromhex("b3000113"), bytes.fromhex("b3000116"))
+            .replace(bytes.fromhex("6d010100"), bytes.fromhex("6d010101"))
+            .replace(bytes.fromhex("a0000141"), bytes.fromhex("a0000131"))
+            .replace(bytes.fromhex("c1010100"), bytes.fromhex("c1010101"))
+        )
+        transport_sleep = ControlGatt(
+            initial_state=on_cool, confirmations=(sleep_confirm,)
+        )
+        coordinator_sleep = PAPAGZCoordinator(
+            SimpleNamespace(),
+            "address-one",
+            command_coalesce_delay=0.02,
+            beep_on_command=False,
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(transport_sleep),
+                indication_timeout=0.01,
+            ),
+        )
+        await coordinator_sleep.async_refresh()
+        climate_sleep = PAPAGZClimate(coordinator_sleep)
+        await asyncio.gather(
+            climate_sleep.async_set_temperature(
+                temperature=22, hvac_mode=HVACMode.HEAT
+            ),
+            climate_sleep.async_set_preset_mode("sleep"),
+        )
+        self.assertEqual(
+            transport_sleep.writes[0][1],
+            bytes.fromhex(
+                "a0280a"
+                "6d0101016f0101006e010100a000013180000130c1010101"
+                "b00001436c010101c4010100b3000116"
+            ),
+        )
+        self.assertEqual(coordinator_sleep.data.state.mode, HvacMode.HEAT)
+        self.assertEqual(coordinator_sleep.data.state.target_temperature, 22)
+        self.assertEqual(coordinator_sleep.data.state.preset_mode, PresetMode.SLEEP)
+
+        # 3. Boost + fan speed and Moist Cool + fan speed
+        boost_fan_confirm = (
+            on_cool.replace(bytes.fromhex("6f010100"), bytes.fromhex("6f010101"))
+            .replace(bytes.fromhex("a0000141"), bytes.fromhex("a0000136"))
+        )
+        transport_bf = ControlGatt(
+            initial_state=on_cool, confirmations=(boost_fan_confirm,)
+        )
+        coordinator_bf = PAPAGZCoordinator(
+            SimpleNamespace(),
+            "address-one",
+            command_coalesce_delay=0.02,
+            beep_on_command=False,
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(transport_bf),
+                indication_timeout=0.01,
+            ),
+        )
+        await coordinator_bf.async_refresh()
+        climate_bf = PAPAGZClimate(coordinator_bf)
+        await asyncio.gather(
+            climate_bf.async_set_preset_mode("boost"),
+            climate_bf.async_set_fan_mode("high"),
+        )
+        self.assertEqual(
+            transport_bf.writes[0][1],
+            bytes.fromhex(
+                "a02409"
+                "b0000142b30001136c010100c4010100"
+                "6f0101016e0101006d01010080000130a0000136"
+            ),
+        )
+        self.assertEqual(coordinator_bf.data.state.preset_mode, PresetMode.BOOST)
+        self.assertEqual(coordinator_bf.data.state.fan, FanMode.HIGH)
+
+        moist_fan_confirm = (
+            on_cool.replace(bytes.fromhex("6e010100"), bytes.fromhex("6e010101"))
+            .replace(bytes.fromhex("a0000141"), bytes.fromhex("a0000132"))
+        )
+        transport_mf = ControlGatt(
+            initial_state=on_cool, confirmations=(moist_fan_confirm,)
+        )
+        coordinator_mf = PAPAGZCoordinator(
+            SimpleNamespace(),
+            "address-one",
+            command_coalesce_delay=0.02,
+            beep_on_command=False,
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(transport_mf),
+                indication_timeout=0.01,
+            ),
+        )
+        await coordinator_mf.async_refresh()
+        climate_mf = PAPAGZClimate(coordinator_mf)
+        await asyncio.gather(
+            climate_mf.async_set_preset_mode("moist_cool"),
+            climate_mf.async_set_fan_mode("low"),
+        )
+        self.assertEqual(
+            transport_mf.writes[0][1],
+            bytes.fromhex(
+                "a02409"
+                "80000130b00001426e0101016f010100"
+                "6d010100c4010100b30001136c010100a0000132"
+            ),
+        )
+        self.assertEqual(coordinator_mf.data.state.preset_mode, PresetMode.MOIST_COOL)
+        self.assertEqual(coordinator_mf.data.state.fan, FanMode.LOW)
 
 
 if __name__ == "__main__":

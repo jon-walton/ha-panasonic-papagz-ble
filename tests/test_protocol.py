@@ -11,6 +11,9 @@ from custom_components.panasonic_papagz_ble.protocol import (
     decode_confirmed_state,
     decode_identity,
     encode_command,
+    plan_command,
+    PlannedCommand,
+    ProtocolError,
 )
 
 
@@ -374,6 +377,270 @@ class MalformedInputTests(unittest.TestCase):
 
         self.assertEqual(state.mode, HvacMode.HEAT)
         self.assertEqual(state.unknown_properties[0xFEFE], bytes.fromhex("abcd"))
+
+
+class CommandPlanningTests(unittest.TestCase):
+    def _golden_state(self, *, power: bool = False, mode: HvacMode = HvacMode.HEAT, aux_heat: bool = False) -> object:
+        return decode_confirmed_state(
+            bytes.fromhex(
+                "a1290a800001"
+                + ("30" if power else "31")
+                + "b00001"
+                + f"{ {HvacMode.AUTO: 0x41, HvacMode.COOL: 0x42, HvacMode.HEAT: 0x43, HvacMode.DRY: 0x44, HvacMode.FAN_ONLY: 0x45}[mode]:02x}"
+                + "b3000113a0000141f40101410d010143f201020000c4010100c10101006c0101"
+                + ("01" if aux_heat else "00")
+            )
+        )
+
+    def test_plan_command_returns_frame_and_expected_and_validates_capabilities(self) -> None:
+        caps = decode_capabilities("0,83,228,46,0,0")
+        state = self._golden_state(power=False, mode=HvacMode.COOL)
+
+        planned = plan_command(
+            CommandIntent(mode=HvacMode.HEAT, target_temperature=24),
+            confirmed_state=state,
+            capabilities=caps,
+            beep=True,
+        )
+
+        self.assertIsInstance(planned, PlannedCommand)
+        self.assertEqual(
+            planned.frame.hex(),
+            "a01806b300011880000130b00001436c010100c4010100d0000141",
+        )
+        self.assertEqual(
+            planned.expected,
+            CommandIntent(
+                power=True,
+                mode=HvacMode.HEAT,
+                target_temperature=24,
+                alone_nanoe=False,
+                aux_heat=False,
+            ),
+        )
+
+        minimal_caps = decode_capabilities("2,128,0,0,0,0")
+        for intent in (
+            CommandIntent(fan=FanMode.LOW),
+            CommandIntent(vertical_vane=VanePosition.POS_1),
+            CommandIntent(horizontal_vane=VanePosition.AUTO),
+            CommandIntent(preset=PresetMode.BOOST),
+            CommandIntent(nanoe=True),
+            CommandIntent(illumination=True),
+            CommandIntent(aux_heat=True),
+        ):
+            with self.subTest(intent=intent):
+                with self.assertRaises(ProtocolError):
+                    plan_command(
+                        intent,
+                        confirmed_state=self._golden_state(power=True, mode=HvacMode.HEAT),
+                        capabilities=minimal_caps,
+                        beep=False,
+                    )
+
+    def test_plan_command_validates_post_coalesce_state_and_carries_aux_heat_on_implicit_power_on(
+        self,
+    ) -> None:
+        caps = decode_capabilities("0,83,228,46,0,0")
+
+        # Implicit power-on into confirmed Heat with aux_heat=True via target_temperature
+        planned_temp = plan_command(
+            CommandIntent(target_temperature=24),
+            confirmed_state=self._golden_state(
+                power=False, mode=HvacMode.HEAT, aux_heat=True
+            ),
+            capabilities=caps,
+            beep=False,
+        )
+        self.assertEqual(
+            planned_temp.frame.hex(),
+            "a00c03b3000118800001306c010101",
+        )
+        self.assertEqual(planned_temp.expected.power, True)
+        self.assertEqual(planned_temp.expected.aux_heat, True)
+
+        # Valid coalesced transitions from incompatible pre-coalesce state
+        self.assertEqual(
+            plan_command(
+                CommandIntent(power=True, fan=FanMode.HIGH),
+                confirmed_state=self._golden_state(power=False, mode=HvacMode.COOL),
+                capabilities=caps,
+            ).expected.fan,
+            FanMode.HIGH,
+        )
+        self.assertEqual(
+            plan_command(
+                CommandIntent(mode=HvacMode.HEAT, aux_heat=True),
+                confirmed_state=self._golden_state(power=False, mode=HvacMode.COOL),
+                capabilities=caps,
+            ).expected.aux_heat,
+            True,
+        )
+        self.assertEqual(
+            plan_command(
+                CommandIntent(mode=HvacMode.COOL, preset=PresetMode.BOOST),
+                confirmed_state=self._golden_state(power=False, mode=HvacMode.FAN_ONLY),
+                capabilities=caps,
+            ).expected.preset,
+            PresetMode.BOOST,
+        )
+        self.assertEqual(
+            plan_command(
+                CommandIntent(mode=HvacMode.COOL, preset=PresetMode.SLEEP),
+                confirmed_state=self._golden_state(power=True, mode=HvacMode.FAN_ONLY),
+                capabilities=caps,
+            ).expected.preset,
+            PresetMode.SLEEP,
+        )
+
+        # Invalid post-coalesce combinations
+        for state, intent in (
+            (
+                self._golden_state(power=True, mode=HvacMode.HEAT),
+                CommandIntent(power=False, aux_heat=True),
+            ),
+            (
+                self._golden_state(power=True, mode=HvacMode.COOL),
+                CommandIntent(mode=HvacMode.FAN_ONLY, preset=PresetMode.SLEEP),
+            ),
+            (
+                self._golden_state(power=False, mode=HvacMode.COOL),
+                CommandIntent(fan=FanMode.HIGH),
+            ),
+            (
+                self._golden_state(power=True, mode=HvacMode.COOL),
+                CommandIntent(mode=HvacMode.DRY, preset=PresetMode.BOOST),
+            ),
+            (
+                self._golden_state(power=True, mode=HvacMode.COOL),
+                CommandIntent(mode=HvacMode.FAN_ONLY, target_temperature=24),
+            ),
+            (
+                self._golden_state(power=True, mode=HvacMode.HEAT),
+                CommandIntent(mode=HvacMode.COOL, aux_heat=True),
+            ),
+        ):
+            with self.subTest(intent=intent):
+                with self.assertRaises(ProtocolError):
+                    plan_command(
+                        intent,
+                        confirmed_state=state,
+                        capabilities=caps,
+                    )
+
+    def test_merged_resolves_power_off_and_active_feature_conflicts_deterministically(
+        self,
+    ) -> None:
+        caps = decode_capabilities("0,83,228,46,0,0")
+        on_heat = self._golden_state(power=True, mode=HvacMode.HEAT)
+
+        # Explicit power-off supersedes earlier active nanoeX or Auxiliary Heat
+        off_after_nanoe = CommandIntent(nanoe=True).merged(power=False)
+        self.assertEqual(off_after_nanoe, CommandIntent(power=False))
+        self.assertEqual(
+            plan_command(off_after_nanoe, confirmed_state=on_heat, capabilities=caps)
+            .expected.power,
+            False,
+        )
+
+        off_after_aux = CommandIntent(aux_heat=True).merged(power=False)
+        self.assertEqual(off_after_aux, CommandIntent(power=False))
+        self.assertEqual(
+            plan_command(off_after_aux, confirmed_state=on_heat, capabilities=caps)
+            .expected.power,
+            False,
+        )
+
+        # Active nanoeX supersedes earlier power-off
+        nanoe_after_off = CommandIntent(power=False).merged(nanoe=True)
+        self.assertEqual(nanoe_after_off, CommandIntent(nanoe=True))
+        planned_nanoe = plan_command(
+            nanoe_after_off, confirmed_state=on_heat, capabilities=caps
+        )
+        self.assertEqual(planned_nanoe.expected.power, True)
+        self.assertEqual(planned_nanoe.expected.nanoe, True)
+
+        # Auxiliary Heat after power-off remains invalid post-coalesce
+        aux_after_off = CommandIntent(power=False).merged(aux_heat=True)
+        self.assertEqual(aux_after_off, CommandIntent(power=False, aux_heat=True))
+        with self.assertRaises(ProtocolError):
+            plan_command(aux_after_off, confirmed_state=on_heat, capabilities=caps)
+
+    def test_plan_command_eliminates_split_brain_for_coalesced_compounds(self) -> None:
+        caps = decode_capabilities("0,83,228,46,0,0")
+
+        # 1. turn_on + nanoeX in confirmed OFF Cool: frame has B000=42, C401=00; expected matches
+        off_cool = self._golden_state(power=False, mode=HvacMode.COOL)
+        planned_turn_on_nanoe = plan_command(
+            CommandIntent(power=True, nanoe=True),
+            confirmed_state=off_cool,
+            capabilities=caps,
+            beep=False,
+        )
+        self.assertEqual(
+            planned_turn_on_nanoe.frame.hex(),
+            "a0110480000130b0000142f201022000c4010100",
+        )
+        self.assertEqual(planned_turn_on_nanoe.expected.power, True)
+        self.assertEqual(planned_turn_on_nanoe.expected.mode, HvacMode.COOL)
+        self.assertEqual(planned_turn_on_nanoe.expected.nanoe, True)
+        self.assertEqual(planned_turn_on_nanoe.expected.alone_nanoe, False)
+
+        # 2. Sleep + mode + target_temperature: frame encodes B000, B300, 6C01, C401
+        on_cool = self._golden_state(power=True, mode=HvacMode.COOL, aux_heat=False)
+        planned_sleep_compound = plan_command(
+            CommandIntent(
+                mode=HvacMode.HEAT,
+                target_temperature=22,
+                preset=PresetMode.SLEEP,
+            ),
+            confirmed_state=on_cool,
+            capabilities=caps,
+            beep=False,
+        )
+        self.assertEqual(
+            planned_sleep_compound.frame.hex(),
+            "a0280a"
+            "6d0101016f0101006e010100a000013180000130c1010101"
+            "b00001436c010100c4010100b3000116",
+        )
+        self.assertEqual(planned_sleep_compound.expected.mode, HvacMode.HEAT)
+        self.assertEqual(planned_sleep_compound.expected.target_temperature, 22)
+        self.assertEqual(planned_sleep_compound.expected.fan, FanMode.QUIET)
+        self.assertEqual(planned_sleep_compound.expected.illumination, False)
+        self.assertEqual(planned_sleep_compound.expected.preset, PresetMode.SLEEP)
+        self.assertEqual(planned_sleep_compound.expected.aux_heat, False)
+
+        # 3. Boost + fan speed & Moist Cool + fan speed: frame encodes A000
+        planned_boost_fan = plan_command(
+            CommandIntent(preset=PresetMode.BOOST, fan=FanMode.HIGH),
+            confirmed_state=on_cool,
+            capabilities=caps,
+            beep=False,
+        )
+        self.assertEqual(
+            planned_boost_fan.frame.hex(),
+            "a02409"
+            "b0000142b30001136c010100c4010100"
+            "6f0101016e0101006d01010080000130a0000136",
+        )
+        self.assertEqual(planned_boost_fan.expected.preset, PresetMode.BOOST)
+        self.assertEqual(planned_boost_fan.expected.fan, FanMode.HIGH)
+
+        planned_moist_fan = plan_command(
+            CommandIntent(preset=PresetMode.MOIST_COOL, fan=FanMode.LOW),
+            confirmed_state=on_cool,
+            capabilities=caps,
+            beep=False,
+        )
+        self.assertEqual(
+            planned_moist_fan.frame.hex(),
+            "a02409"
+            "80000130b00001426e0101016f010100"
+            "6d010100c4010100b30001136c010100a0000132",
+        )
+        self.assertEqual(planned_moist_fan.expected.preset, PresetMode.MOIST_COOL)
+        self.assertEqual(planned_moist_fan.expected.fan, FanMode.LOW)
 
 
 if __name__ == "__main__":

@@ -277,15 +277,10 @@ class PAPAGZClimate(CoordinatorEntity[PAPAGZCoordinator], ClimateEntity):
         await self._async_write(mode=mode)
 
     async def async_set_fan_mode(self, fan_mode: str) -> None:
-        """Set a supported fan mode while the air conditioner is confirmed on."""
+        """Set a supported fan mode; power state is validated after coalescing."""
 
         if fan_mode not in self.fan_modes:
             raise ServiceValidationError(f"unsupported fan mode: {fan_mode!r}")
-        if self.coordinator.data is None or not self.coordinator.data.state.power:
-            raise ServiceValidationError(
-                "fan changes while the air conditioner is confirmed off "
-                "are not supported"
-            )
         await self._async_write(fan=FanMode(fan_mode))
 
     async def async_set_swing_mode(self, swing_mode: str) -> None:
@@ -309,7 +304,7 @@ class PAPAGZClimate(CoordinatorEntity[PAPAGZCoordinator], ClimateEntity):
         await self._async_write(horizontal_vane=VanePosition(swing_horizontal_mode))
 
     async def async_set_preset_mode(self, preset_mode: str) -> None:
-        """Set a capability-backed comfort preset and wait for A1 readback."""
+        """Set a comfort preset; mode and capability rules are validated post-coalesce."""
 
         try:
             preset = PresetMode(preset_mode)
@@ -317,27 +312,6 @@ class PAPAGZClimate(CoordinatorEntity[PAPAGZCoordinator], ClimateEntity):
             raise ServiceValidationError(
                 f"unsupported preset mode: {preset_mode!r}"
             ) from exc
-        state = self.coordinator.data.state if self.coordinator.data else None
-        if preset == PresetMode.BOOST:
-            if (
-                state is None
-                or not state.power
-                or state.mode not in (HvacMode.COOL, HvacMode.HEAT)
-            ):
-                raise ServiceValidationError(
-                    "boost requires the air conditioner to be confirmed active in "
-                    "Cool or Heat mode"
-                )
-            if preset_mode not in self.preset_modes:
-                raise ServiceValidationError(
-                    f"unsupported preset mode: {preset_mode!r}"
-                )
-        elif preset_mode not in self.preset_modes:
-            raise ServiceValidationError(f"unsupported preset mode: {preset_mode!r}")
-        if preset == PresetMode.SLEEP and (
-            state is None or state.mode == HvacMode.FAN_ONLY
-        ):
-            raise ServiceValidationError("sleep is not supported in fan-only operation")
         await self._async_write(preset=preset)
 
     async def async_set_temperature(self, **kwargs: Any) -> None:
