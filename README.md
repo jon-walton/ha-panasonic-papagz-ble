@@ -1,5 +1,7 @@
 # Panasonic PAPAGZ BLE for Home Assistant
 
+[简体中文](README.zh-CN.md)
+
 Local Bluetooth Low Energy control for supported mainland-China Panasonic air conditioners using the PAPAGZ protocol. The initially hardware-verified model is `CS-Y18KT10N`.
 
 This repository is a HACS-compatible custom integration. The installable code is exclusively in `custom_components/panasonic_papagz_ble/`; development files, tests, and deployment tooling are not copied into Home Assistant.
