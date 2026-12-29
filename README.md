@@ -12,7 +12,7 @@ The integration discovers connectable advertisements named `PAPAGZ-CS*`, `PAPAGZ
 
 Automated tests use a fake GATT boundary and never access Bluetooth or a physical air conditioner. The standalone probe is read-only by default. A live write is a separate, explicitly guarded human workflow; no test, deployment command, or routine smoke test can invoke it implicitly.
 
-No CI or automated release workflow is provided or required. Installation and development can remain private and direct from a checkout.
+GitHub Actions runs `./scripts/check`, Home Assistant's `hassfest`, and HACS validation on pushes and pull requests. Direct local deployment from a checkout remains supported for development.
 
 ## Installation
 
