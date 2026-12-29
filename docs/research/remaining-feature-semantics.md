@@ -201,7 +201,14 @@ active standalone nanoeX =
 
 **Production-observed decoded tuples:** Heat + nanoeX ON → Fan used one command and confirmed `RUN_STATUS=30`, `RUN_MODE=45`, `F201=2000`, `C401=01`; nanoeX OFF from that active Fan state confirmed `RUN_STATUS=30`, `RUN_MODE=45`, `F201=0000`, `C401=00`; standalone OFF confirmed `RUN_STATUS=31`, `RUN_MODE=45`, `F201=2000`, `C401=01`. The complete raw post-write `A1` bytes were not retained. Those tuples were reconstructed in complete regression fixtures; exact outgoing frames are asserted through fake GATT.
 
-**Still needs hardware verification:** physical airflow and panel behavior, persistence across disconnect/reconnect, and whether a normal power-off command (without rewriting nanoe fields) differs from the app's dedicated standalone-off command.
+**Hardware-verified standalone nanoeX round trip (`CS-Y18KT10N`, Game Room unit, issue #23):**
+
+- **Normal power-off from Heat + nanoeX ON (`a0090280000131d0000141`):** confirmed `8000=31`, `B000=43`, `F201=2000`, `C401=00`.
+- **Off → standalone nanoeX ON (`a0150580000130b0000145f201022000c4010101d0000141`):** confirmed `8000=30`, `B000=45`, `F201=2000`, `C401=01`; human-confirmed physical unit turned on.
+- **Standalone nanoeX ON → dedicated standalone OFF (`a0150580000131b0000145f201022000c4010101d0000141`):** confirmed `8000=31`, `B000=45`, `F201=2000`, `C401=01`; human-confirmed physical unit turned off.
+- **Disconnect/reconnect readback:** 21-property `A1` persisted `8000=31`, `B000=45`, `F201=2000`, `C401=01`, proving `F201=2000` and `C401=01` remain latched while `RUN_STATUS=OFF`.
+- **Ordinary climate power-off (`a0090280000131d0000141`) from active standalone nanoeX:** produced the exact same 16-property post-write `A1` and 21-property reconnect `A1` byte-for-byte as dedicated standalone OFF (`8000=31`, `B000=45`, `F201=2000`, `C401=01`).
+- **HA switch-off caveat:** Because active ordinary `Fan + nanoeX` also reports `C401=01`, `protocol.py` gates `RUN_STATUS=31` on `confirmed_power=False`; toggling the `nanoex` switch off while standalone nanoeX is running currently sends `8000=30, B000=45, F201=0000, C401=00` (keeping Fan running) rather than `8000=31`, while `climate.turn_off` powers down standalone nanoeX cleanly.
 
 ### 2.3 Home Assistant model
 
@@ -271,7 +278,7 @@ Their source mappings remain useful for future models but are not planning commi
 
 1. **Self-Clean active-state capture.** Collect consecutive `A1` before start, after `1201=000001`, and after automatic/manual completion. Record `8000`, `B000`, fan/vane values, duration, cancellation, and physical unit behavior.
 2. **Sterilization lifecycle.** Determine whether `6B01=01` is finite or latched, whether `00` cancels it, what `8000`/`B000` become, and whether the physical/unit UI locks normal controls. The mini-app index-14 flow is internally inconsistent.
-3. **Standalone nanoeX round trip.** Capture transition `OFF/normal -> standalone ON -> standalone OFF`, confirm the four-state tuple and whether `F201/C401` remain latched, plus behavior after BLE reconnect.
+3. **Standalone nanoeX round trip (verified on Game Room unit, issue #23).** Transition `OFF -> standalone ON -> standalone OFF` confirmed `(30,45,2000,01)` -> `(31,45,2000,01)`, latch persistence across BLE reconnect, physical on/off behavior, and byte-for-byte equivalence with ordinary `8000=31` power-off.
 4. **Timer round trip.** Choose one relative timer and one daily schedule; verify `C5xx` byte order, current-clock requirement, enabled-bit placement, persistence, and resulting `A1` values. The mini-app timing code supports this, but no live schedule capture is present.
 5. **Second Sleep meaning.** Ask what distinguishes More entries 7 and 8; both write/read `6D01`, so this may be a duplicate/legacy capability bit.
 6. **Preset conflict matrix.** Verify active/readback behavior when Powerful, Moist Cool, Sleep, Auxiliary Heat, and scene-like states are combined or changed. The mini-app has explicit compound clears, but hardware precedence is not captured.

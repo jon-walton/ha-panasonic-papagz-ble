@@ -224,7 +224,7 @@ Replicate these multi-property writes so the indoor unit's firmware accepts stat
 4. **Toggling nanoeX (`F201`):**
    - While AC is ON (normal mode, including active Fan with `C401=01`): send `RUN_STATUS = 0x30`, `RUN_MODE = <current_mode>`, `NANOE = 2000` (or `0000` to turn off), `ALONE_NANOE = 00`. Keep the nanoeX feature switch available in ordinary Fan. Turning nanoeX OFF from this active state must not send `RUN_STATUS=31`.
    - While AC is OFF (turn ON standalone nanoeX): send `RUN_STATUS = 0x30`, `RUN_MODE = 0x45` (Fan), `NANOE = 2000`, `ALONE_NANOE = 01`.
-   - Turning OFF standalone nanoeX: send `RUN_STATUS = 0x31`, `RUN_MODE = 0x45`, `NANOE = 2000`, `ALONE_NANOE = 01`.
+   - Turning OFF standalone nanoeX: send `RUN_STATUS = 0x31`, `RUN_MODE = 0x45`, `NANOE = 2000`, `ALONE_NANOE = 01` (hardware-verified on `CS-Y18KT10N`, issue #23: `F201=2000` and `C401=01` remain latched while `RUN_STATUS=31` and persist across reconnect; ordinary `RUN_STATUS=31` power-off from active standalone nanoeX produces the identical `A1` state).
 5. **Enabling Powerful (`6F01`):** Set `RUN_MODE` (Cool or Heat), `WARN_SET`, `AUXILIARY_HEAT` (`00` for Cool, `01` for Heat), `ALONE_NANOE = 00`, `COLD_OR_HOT = 01`, `MOIST_COLD = 00`, `SLEEP = 00`, `RUN_STATUS = 30`.
 6. **Enabling Moist Cool (`6E01`):** Set `RUN_STATUS = 30`, `RUN_MODE = 42` (Cool), `MOIST_COLD = 01`, `COLD_OR_HOT = 00`, `SLEEP = 00`, `ALONE_NANOE = 00`, `WARN_SET = <cool_temp>`, `AUXILIARY_HEAT = 00`.
 7. **Enabling Sleep (`6D01`):** Requires AC ON. Set `SLEEP = 01`, `COLD_OR_HOT = 00`, `MOIST_COLD = 00`, `WIND_SET = 31` (VOL0), `RUN_STATUS = 30`, `ILLUMINATION = 01` (wire value for public panel OFF/dim).
