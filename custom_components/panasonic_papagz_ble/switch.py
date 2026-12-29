@@ -28,6 +28,8 @@ async def async_setup_entry(hass: Any, entry: Any, async_add_entities: Any) -> N
             entities.append(PAPAGZIlluminationSwitch(coordinator))
         if capabilities.supports_aux_heat:
             entities.append(PAPAGZAuxHeatSwitch(coordinator))
+        if capabilities.supports_self_clean:
+            entities.append(PAPAGZSelfCleanSwitch(coordinator))
         return entities
 
     add_entities_once_when_ready(
@@ -134,3 +136,30 @@ class PAPAGZAuxHeatSwitch(PAPAGZCoordinatorEntity, SwitchEntity):
         """Disable Auxiliary Heat; Heat mode is validated after coalescing."""
 
         await self._async_write_command(CommandIntent(aux_heat=False))
+
+
+class PAPAGZSelfCleanSwitch(PAPAGZCoordinatorEntity, SwitchEntity):
+    """Expose Internal Self-Clean (0x1201) as a capability-gated switch."""
+
+    _attr_translation_key = "self_clean"
+
+    def __init__(self, coordinator: PAPAGZCoordinator) -> None:
+        super().__init__(coordinator, "self_clean")
+
+    @property
+    def is_on(self) -> bool | None:
+        """Return confirmation-only Internal Self-Clean state."""
+
+        if self.coordinator.data is None:
+            return None
+        return self.coordinator.data.state.self_clean
+
+    async def async_turn_on(self, **_kwargs: Any) -> None:
+        """Start Internal Self-Clean and wait for matching A1 state."""
+
+        await self._async_write_command(CommandIntent(self_clean=True))
+
+    async def async_turn_off(self, **_kwargs: Any) -> None:
+        """Cancel Internal Self-Clean and wait for matching A1 state."""
+
+        await self._async_write_command(CommandIntent(self_clean=False))

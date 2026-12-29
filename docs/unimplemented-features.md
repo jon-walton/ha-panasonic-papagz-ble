@@ -10,31 +10,14 @@ Per [`docs/adr/0002-entity-model-for-remaining-features.md`](adr/0002-entity-mod
 
 | Item | Wire source | Current handling in code | What is missing / blocking |
 | --- | --- | --- | --- |
-| **Internal Self-Clean / Drying** | `0x1201` (`DRY_OR_CLEAN`, 3 bytes); `0xB008` `X2[5]` (`supports_self_clean`), `X2[4]` (clean vs. dry) | `supports_self_clean` decoded on `Capabilities`; `0x1201` in `_KNOWN_STATE_EPCS` (raw bytes in `properties`) | Needs hardware verification of active `A1` state, `RUN_STATUS`/`RUN_MODE` side effects, completion, cancellation, and control exclusivity (see [§1.1](#11-internal-self-clean-0x1201)) |
-| **Sterilization** | `0x6B01` (`STERILIZATION`, 1 byte); `0xB008` `X3[4]` (`supports_sterilization`) | `supports_sterilization` decoded on `Capabilities`; `0x6B01` in `_KNOWN_STATE_EPCS` (raw bytes in `properties`) | Mini-app UI flow has no stop branch and inconsistent locking; needs hardware verification of lifecycle and cancellation (see [§1.2](#12-sterilization-0x6b01)) |
-| **Timers & Device Clock** | `0xC501` (`CURRENT_TIME`), `0xC601` (`BOOT_TIMING` daily), `0xC701` (`SHUTDOWN_TIMING` daily), `0xC801` (relative on), `0xC901` (relative off); `0xB008` `X3[6:8]` | `0xC501`–`0xC901` in `_KNOWN_STATE_EPCS` (raw bytes in `properties`); `0xC801`/`0xC901` observed as `000168` | No entity model or read/write codec implemented; needs live `A1` round-trip verification (see [§1.3](#13-timers-and-device-clock-0xc5010xc901)) |
+| **Sterilization** | `0x6B01` (`STERILIZATION`, 1 byte); `0xB008` `X3[4]` (`supports_sterilization`) | `supports_sterilization` decoded on `Capabilities`; `0x6B01` in `_KNOWN_STATE_EPCS` (raw bytes in `properties`) | Kept unavailable: `CS-Y18KT10N` remote/mini-app expose no Sterilization control, `6B01=01` produces conflicting raw `A1` vs. panel/app state, and `6B01=00` leaves side-effect state active (see [§1.1](#11-sterilization-0x6b01)) |
+| **Timers & Device Clock** | `0xC501` (`CURRENT_TIME`), `0xC601` (`BOOT_TIMING` daily), `0xC701` (`SHUTDOWN_TIMING` daily), `0xC801` (relative on), `0xC901` (relative off); `0xB008` `X3[6:8]` | `0xC501`–`0xC901` in `_KNOWN_STATE_EPCS` (raw bytes in `properties`); `0xC801`/`0xC901` verified on `CS-Y18KT10N` (`X3[6:8]="10"`) | No entity model or read/write codec implemented yet; daily schedules (`0xC601`/`0xC701`) and `0xC501` are unsupported/ignored on `CS-Y18KT10N` (see [§1.2](#12-timers-and-device-clock-0xc5010xc901)) |
 | **Run Forbidden Flag** | `0x8400` (`ERRORCODE`, byte 9 `runForbidden`) | Decoded into `ConfirmedState.run_forbidden`; shown in opt-in diagnostics | Not exposed as a diagnostic sensor or binary sensor |
 | **Standalone nanoeX Marker** | `0xC401` (`ALONE_NANOE`, 1 byte) | Decoded into `ConfirmedState.alone_nanoe`; used internally for command planning/state retention | Not exposed directly (active operation is represented by `climate` + `nanoex` switch) |
 | **Model / Capability Metadata** | `0x7F01` (`MODEL_CAP_RAW`, 20 bytes) | In `_KNOWN_STATE_EPCS` (raw bytes in `properties`) | Bytes `0..5` are ASCII `"CS-24\x00"` and bytes `6..11` mirror the 6 `0xB008` capability octets; trailing bytes `12..19` (`00 0A 00 00 00 00 00 00`) are undecoded |
 | **Away Dehumidification** | `0xC001` (`OUT_WET`, 1 byte); `0xB008` `X2[7]` | In `_KNOWN_STATE_EPCS` (raw bytes in `properties`); `X2[7]=0` on `CS-Y18KT10N` | Unsupported for `CS-Y18KT10N` (`X2[7]=0`); do not expose merely because `A1` contains a zero-valued EPC |
 
-### 1.1 Internal Self-Clean (`0x1201`)
-
-- **Mini-app wire behavior** (`deviceInfoSub/pages/more/more.js`, `airConditioner.js`, `utils/util.js`):
-  - Capability `X2[4] == 0` selects Internal Self-Clean (`内部洁净`); `X2[4] == 1` selects Drying (`干燥`).
-  - Start sends only `1201 = 000001` (`ON_2`) + buzzer (note: `staticMap.DRY_OR_CLEAN` has an unused `010000` literal, but the actual send path and `A1` read value use `000001` / `000000`):
-    ```text
-    A0 0A 02 1201 03 000001 D000 01 41
-    ```
-  - Stop sends only `1201 = 000000` (`OFF_2`) + buzzer:
-    ```text
-    A0 0A 02 1201 03 000000 D000 01 41
-    ```
-  - Neither start nor stop writes `8000` (`RUN_STATUS`) or `B000` (`RUN_MODE`).
-- **UI exclusivity**: When `1201 == 1`, the mini-app navigates to an exclusive special page (`inoperable = true`), hiding normal mode/temperature/fan controls while keeping vane controls and the stop action available. It is not verified whether the unit's firmware itself rejects normal HVAC writes during Self-Clean.
-- **Open hardware verification**: Collect consecutive `A1` frames before start, after `1201=000001`, and after automatic/manual completion; record `8000`, `B000`, fan/vane values, duration, cancellation behavior, and physical unit behavior.
-
-### 1.2 Sterilization (`0x6B01`)
+### 1.1 Sterilization (`0x6B01`)
 
 - **Mini-app wire behavior** (`deviceInfoSub/pages/more/more.js`, `airConditioner.js`):
   - Start sends only `6B01 = 01` + buzzer without `8000` or `B000`:
@@ -42,14 +25,27 @@ Per [`docs/adr/0002-entity-model-for-remaining-features.md`](adr/0002-entity-mod
     A0 08 02 6B01 01 01 D000 01 41
     ```
   - Inverse off payload would be `A0 08 02 6B01 01 00 D000 01 41`, **but the mini-app implements no stop branch** for Sterilization: it navigates to the special page without setting `inoperable`, without a title, without a `6B01` stop handler, and with a watcher that checks `DRY_OR_CLEAN` (`1201`) instead of `STERILIZATION` (`6B01`).
-- **Open hardware verification**: Determine whether `6B01=01` is finite or latched, whether `6B01=00` cancels it, what `8000`/`B000` become while active, and whether normal HVAC controls are affected.
+- **Hardware-verified behavior on `CS-Y18KT10N` (`X3[4]=1`)**:
+  - Neither the physical remote nor the WeChat mini-app exposes a Sterilization control for `CS-Y18KT10N`.
+  - Writing `6B01=01` latches `6B01=01` across reconnects and forces `8000=30` (ON), `B000=45` (`fan_only`), `B300=1b` (`27.0 °C`), `A000=37` (`turbo`), `C401=01` (`ALONE_NANOE`), and `0D01=43`, while leaving vertical/horizontal vanes unchanged.
+  - **Physical vs. raw `A1` disagreement**: While `A1` reports `0D01=43` (`nanoeX` on), `C401=01`, and `B300=1b` (`27.0 °C`), the unit's physical nanoeX LED is off, its panel shows `°C` with no temperature digits, and the mini-app displays standalone nanoeX with full fan.
+  - **Cancellation & HVAC controls**: Writing `6B01=00` is accepted (`6B01` omitted in immediate `A1`, `00` on reconnect) but leaves the unit in `fan_only 27.0 °C turbo` with `C401=01` rather than restoring prior HVAC state. Changing fan (`A000`) is accepted while `6B01=01` remains active; changing HVAC mode (e.g., `heat 22 °C` with `C401=00`) or powering off (`8000=31`) clears `6B01` to `00`.
+- **Decision**: Keep Sterilization unavailable in Home Assistant (no entity exposed; `0x6B01` remains in `_KNOWN_STATE_EPCS` for opt-in diagnostics only).
 
-### 1.3 Timers and Device Clock (`0xC501`–`0xC901`)
+### 1.2 Timers and Device Clock (`0xC501`–`0xC901`)
 
-- **Mini-app wire behavior** (`timing/timing.js`, `timingSetUp/timingSetUp.js`):
-  - `0xC601` (daily on), `0xC701` (daily off), `0xC801` (relative on), and `0xC901` (relative off) encode 3-byte values with an enable byte + hex minutes (e.g. observed `000168` = disabled, 360 minutes).
-  - `0xC501` carries the device clock.
-- **Open hardware verification**: Run a live `A1` round-trip on one relative timer and one daily schedule to verify byte order, whether `0xC501` clock sync is required, enable-bit placement, and persistence.
+- **Relative timers (`0xC801` relative on, `0xC901` relative off — hardware-verified on `CS-Y18KT10N`, `X3[6:8]="10"`):**
+  - **Wire format:** 3 bytes `<enable:1> <minutes_uint16_be:2>` (`0x01` = enabled, `0x00` = disabled; e.g., `01003c` = enabled, 60 minutes; `000168` = disabled, 360 minutes).
+  - **No clock sync required:** Relative timers are accepted with `response=True` without writing `0xC501`, appear immediately in `0xA1`, and persist across reconnects.
+  - **Disabling behavior:** Writing `0x00` in byte 0 clears the enable byte to `0x00` while preserving the unit's previously stored minutes (the minutes bytes in a disable write are ignored).
+  - **Natural firing behavior:** When `0xC901 = 010001` (1 minute) fires, power transitions to OFF (`0x8000=31`) and `0xA1` reports `0xC801`/`0xC901` as `000168` while OFF; upon powering back ON (`0x8000=30`), `0xC901` reports `000001` (disabled, retaining the last active duration).
+- **Daily schedules (`0xC601` `BOOT_TIMING`, `0xC701` `SHUTDOWN_TIMING`) and Device Clock (`0xC501` `CURRENT_TIME`):**
+  - Absent from `0xA1` on `CS-Y18KT10N` (`X3[6:8]="10"`, where `X3[6]=1` enables relative timers and `X3[7]=0`).
+  - Writes to `0xC501`, `0xC601`, and `0xC701` are ignored on `CS-Y18KT10N` (neither reflected in `0xA1` nor triggered at the scheduled time).
+  - **Open hardware verification (other models where `X3[7]=1`):** Verify `0xC501` clock encoding and daily schedule byte order/persistence on hardware that advertises daily schedule support.
+- **Home Assistant entity mapping:**
+  - Relative timers (`0xC801`/`0xC901`, gated on `X3[6] == "1"`) map cleanly to **`number`** (duration in minutes) + **`switch`** (enable/disable) entities, rather than `time` entities (which represent wall-clock time-of-day).
+  - Daily schedules (`0xC601`/`0xC701`, gated on `X3[7] == "1"`) would map to `time` + `switch` entities alongside `0xC501` clock sync.
 
 ---
 

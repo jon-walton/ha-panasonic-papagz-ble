@@ -8,6 +8,7 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
             PAPAGZAuxHeatSwitch,
             PAPAGZIlluminationSwitch,
             PAPAGZNanoeSwitch,
+            PAPAGZSelfCleanSwitch,
             async_setup_entry as async_setup_switches,
         )
 
@@ -35,7 +36,12 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
         entities = [entity for batch in added for entity in batch]
         self.assertEqual(
             [type(entity) for entity in entities],
-            [PAPAGZNanoeSwitch, PAPAGZIlluminationSwitch, PAPAGZAuxHeatSwitch],
+            [
+                PAPAGZNanoeSwitch,
+                PAPAGZIlluminationSwitch,
+                PAPAGZAuxHeatSwitch,
+                PAPAGZSelfCleanSwitch,
+            ],
         )
         self.assertEqual(
             [entity.unique_id for entity in entities],
@@ -43,12 +49,14 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
                 "B812DAFA44CC_0900_CS-Y18KT10N_nanoex",
                 "B812DAFA44CC_0900_CS-Y18KT10N_illumination",
                 "B812DAFA44CC_0900_CS-Y18KT10N_aux_heat",
+                "B812DAFA44CC_0900_CS-Y18KT10N_self_clean",
             ],
         )
         self.assertTrue(all(entity.device_info == entities[0].device_info for entity in entities))
         self.assertTrue(entities[0].is_on)
         self.assertTrue(entities[1].is_on)
         self.assertTrue(entities[2].is_on)
+        self.assertFalse(entities[3].is_on)
         self.assertTrue(all(entity.available for entity in entities))
 
     async def test_unsupported_feature_switches_are_not_created_after_setup(self) -> None:
@@ -58,7 +66,7 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
             async def read_gatt_char(self, _uuid) -> bytes:
                 for frame in self.frames:
                     self.callback(None, bytearray(frame))
-                return b"0,80,228,0,0,0"
+                return b"0,80,224,0,0,0"
 
         transport = UnsupportedFeatureGatt((B1, A1))
         coordinator = PAPAGZCoordinator(
@@ -3726,6 +3734,83 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(coordinator_mf.data.state.preset_mode, PresetMode.MOIST_COOL)
         self.assertEqual(coordinator_mf.data.state.fan, FanMode.LOW)
+
+    async def test_self_clean_switch_lifecycle_and_power_on_cancellation(self) -> None:
+        from custom_components.panasonic_papagz_ble.switch import PAPAGZSelfCleanSwitch
+
+        active_confirm = (
+            A1.replace(bytes.fromhex("80000130"), bytes.fromhex("80000131"))
+            .replace(bytes.fromhex("120103000000"), bytes.fromhex("120103000001"))
+        )
+        stopped_confirm = active_confirm.replace(
+            bytes.fromhex("120103000001"), bytes.fromhex("120103000000")
+        )
+        transport = ControlGatt(
+            initial_state=A1,
+            confirmations=(active_confirm, stopped_confirm),
+            realistic_16_prop=False,
+        )
+        coordinator = PAPAGZCoordinator(
+            SimpleNamespace(),
+            "address-one",
+            command_coalesce_delay=0.0,
+            beep_on_command=True,
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(transport),
+                indication_timeout=0.01,
+            ),
+        )
+        await coordinator.async_refresh()
+        self_clean = PAPAGZSelfCleanSwitch(coordinator)
+        self.assertFalse(self_clean.is_on)
+
+        await self_clean.async_turn_on()
+        self.assertEqual(
+            transport.writes[0][1],
+            bytes.fromhex("a00a02120103000001d0000141"),
+        )
+        self.assertTrue(self_clean.is_on)
+        self.assertFalse(coordinator.data.state.power)
+
+        await self_clean.async_turn_off()
+        self.assertEqual(
+            transport.writes[1][1],
+            bytes.fromhex("a00a02120103000000d0000141"),
+        )
+        self.assertFalse(self_clean.is_on)
+        self.assertFalse(coordinator.data.state.power)
+
+        resume_confirm = (
+            active_confirm.replace(bytes.fromhex("80000131"), bytes.fromhex("80000130"))
+            .replace(bytes.fromhex("120103000001"), bytes.fromhex("120103000000"))
+        )
+        transport_resume = ControlGatt(
+            initial_state=active_confirm,
+            confirmations=(resume_confirm,),
+            realistic_16_prop=False,
+        )
+        coordinator_resume = PAPAGZCoordinator(
+            SimpleNamespace(),
+            "address-one",
+            command_coalesce_delay=0.0,
+            beep_on_command=True,
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(transport_resume),
+                indication_timeout=0.01,
+            ),
+        )
+        await coordinator_resume.async_refresh()
+        self_clean_resume = PAPAGZSelfCleanSwitch(coordinator_resume)
+        self.assertTrue(self_clean_resume.is_on)
+
+        climate = PAPAGZClimate(coordinator_resume)
+        await climate.async_turn_on()
+        self.assertTrue(coordinator_resume.data.state.power)
+        self.assertFalse(self_clean_resume.is_on)
 
 
 

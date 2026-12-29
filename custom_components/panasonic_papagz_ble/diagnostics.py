@@ -65,6 +65,7 @@ def _confirmed_state_snapshot(snapshot: AirConditionerSnapshot) -> dict[str, Any
         "alone_nanoe": state.alone_nanoe,
         "illumination": state.illumination,
         "aux_heat": state.aux_heat,
+        "self_clean": state.self_clean,
         "fault_active": state.fault_active,
         "error_code": state.error_code,
         "run_forbidden": state.run_forbidden,

@@ -911,6 +911,112 @@ class CommandPlanningTests(unittest.TestCase):
         self.assertEqual(planned.expected.mode, HvacMode.HEAT)
         self.assertEqual(planned.expected.preset, PresetMode.NONE)
 
+    def test_self_clean_encoding_decoding_and_capability_gating(self) -> None:
+        caps = decode_capabilities("0,83,228,46,0,0")
+        unsupported_caps = decode_capabilities("0,83,224,46,0,0")
+        on_state = self._golden_state(power=True, mode=HvacMode.HEAT, aux_heat=False)
+
+        start_beep = plan_command(
+            CommandIntent(self_clean=True),
+            confirmed_state=on_state,
+            capabilities=caps,
+            beep=True,
+        )
+        self.assertEqual(start_beep.frame.hex(), "a00a02120103000001d0000141")
+        self.assertEqual(start_beep.expected.power, False)
+        self.assertEqual(start_beep.expected.self_clean, True)
+
+        start_silent = plan_command(
+            CommandIntent(self_clean=True),
+            confirmed_state=on_state,
+            capabilities=caps,
+            beep=False,
+        )
+        self.assertEqual(start_silent.frame.hex(), "a00601120103000001")
+
+        active_frame = bytes.fromhex(
+            "a15411"
+            "80000131"
+            "84000a2a00000b010000000000"
+            "88000142"
+            "a0000134"
+            "b0000143"
+            "b3000116"
+            "0d010141"
+            "120103000001"
+            "6d010100"
+            "6e010100"
+            "6f010100"
+            "c0010100"
+            "c4010100"
+            "c80103000168"
+            "c90103000168"
+            "f201022000"
+            "f4010144"
+        )
+        active_state = decode_confirmed_state(active_frame)
+        self.assertFalse(active_state.power)
+        self.assertTrue(active_state.self_clean)
+
+        omitted_1201_frame = bytes.fromhex(
+            "a14e10"
+            "80000131"
+            "84000a2a00000b010000000000"
+            "88000142"
+            "a0000136"
+            "b0000143"
+            "b3000116"
+            "0d010141"
+            "6d010100"
+            "6e010100"
+            "6f010100"
+            "c0010100"
+            "c4010100"
+            "c80103000168"
+            "c90103000168"
+            "f201022000"
+            "f4010143"
+        )
+        retained = decode_confirmed_state(omitted_1201_frame).with_retained_optional_state(
+            active_state
+        )
+        self.assertTrue(retained.self_clean)
+
+        stop_beep = plan_command(
+            CommandIntent(self_clean=False),
+            confirmed_state=active_state,
+            capabilities=caps,
+            beep=True,
+        )
+        self.assertEqual(stop_beep.frame.hex(), "a00a02120103000000d0000141")
+        self.assertEqual(stop_beep.expected.power, False)
+        self.assertEqual(stop_beep.expected.self_clean, False)
+
+        stop_silent = plan_command(
+            CommandIntent(self_clean=False),
+            confirmed_state=active_state,
+            capabilities=caps,
+            beep=False,
+        )
+        self.assertEqual(stop_silent.frame.hex(), "a00601120103000000")
+
+        resume_heat = plan_command(
+            CommandIntent(target_temperature=23),
+            confirmed_state=active_state.with_retained_optional_state(on_state),
+            capabilities=caps,
+            beep=True,
+        )
+        self.assertEqual(resume_heat.expected.power, True)
+        self.assertEqual(resume_heat.expected.self_clean, False)
+
+        with self.assertRaises(ProtocolError):
+            plan_command(
+                CommandIntent(self_clean=True),
+                confirmed_state=on_state,
+                capabilities=unsupported_caps,
+                beep=True,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

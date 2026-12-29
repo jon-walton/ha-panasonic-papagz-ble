@@ -63,6 +63,9 @@
       },
       "aux_heat": {
         "name": "Auxiliary Heat"
+      },
+      "self_clean": {
+        "name": "Internal Self-Clean"
       }
     },
     "binary_sensor": {

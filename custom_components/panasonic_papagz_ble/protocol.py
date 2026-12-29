@@ -5,7 +5,7 @@ This module deliberately has no Home Assistant or Bluetooth-library imports.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 import json
 import re
@@ -113,6 +113,7 @@ class CommandIntent:
     alone_nanoe: bool | None = None
     illumination: bool | None = None
     aux_heat: bool | None = None
+    self_clean: bool | None = None
 
     def merged(
         self,
@@ -129,6 +130,7 @@ class CommandIntent:
         alone_nanoe: bool | None = None,
         illumination: bool | None = None,
         aux_heat: bool | None = None,
+        self_clean: bool | None = None,
     ) -> CommandIntent:
         """Apply later intent, allowing off to supersede active fields."""
 
@@ -158,6 +160,7 @@ class CommandIntent:
                 other.illumination if illumination is None else illumination
             )
             aux_heat = other.aux_heat if aux_heat is None else aux_heat
+            self_clean = other.self_clean if self_clean is None else self_clean
 
         if power is False:
             return CommandIntent(
@@ -176,12 +179,22 @@ class CommandIntent:
                     illumination if illumination is not None else self.illumination
                 ),
                 aux_heat=aux_heat,
+                self_clean=self_clean,
             )
         active_fields = (
             mode is not None
             or target_temperature is not None
             or preset in (PresetMode.SLEEP, PresetMode.MOIST_COOL)
         )
+        if self_clean is True and not active_fields and power is not True:
+            return CommandIntent(
+                vertical_vane=vertical_vane or self.vertical_vane,
+                horizontal_vane=horizontal_vane or self.horizontal_vane,
+                illumination=(
+                    illumination if illumination is not None else self.illumination
+                ),
+                self_clean=True,
+            )
         next_power = (
             True
             if active_fields
@@ -190,6 +203,13 @@ class CommandIntent:
             else None
             if self.power is False and nanoe is True
             else self.power
+        )
+        next_self_clean = (
+            False
+            if (active_fields or next_power is True) and self.self_clean is True
+            else self_clean
+            if self_clean is not None
+            else self.self_clean
         )
         return CommandIntent(
             power=next_power,
@@ -219,6 +239,7 @@ class CommandIntent:
                 illumination if illumination is not None else self.illumination
             ),
             aux_heat=aux_heat if aux_heat is not None else self.aux_heat,
+            self_clean=next_self_clean,
         )
 
     def describe_mismatches(
@@ -286,6 +307,14 @@ class CommandIntent:
         ):
             mismatches.append(
                 f"aux_heat (expected={self.aux_heat}, got={state.aux_heat})"
+            )
+        if (
+            self.self_clean is not None
+            and not (0x1201 not in state.properties and 0x1201 in allow_omitted_epcs)
+            and state.self_clean != self.self_clean
+        ):
+            mismatches.append(
+                f"self_clean (expected={self.self_clean}, got={state.self_clean})"
             )
         return mismatches
 
@@ -441,12 +470,13 @@ class ConfirmedState:
     alone_nanoe: bool | None
     illumination: bool | None
     aux_heat: bool | None
-    fault_active: bool | None
-    error_code: str | None
-    run_forbidden: int | None
-    humidity: int | None
-    properties: dict[int, bytes]
-    unknown_properties: dict[int, bytes]
+    self_clean: bool | None = None
+    fault_active: bool | None = None
+    error_code: str | None = None
+    run_forbidden: int | None = None
+    humidity: int | None = None
+    properties: dict[int, bytes] = field(default_factory=dict)
+    unknown_properties: dict[int, bytes] = field(default_factory=dict)
 
     @property
     def preset_mode(self) -> PresetMode:
@@ -501,6 +531,11 @@ class ConfirmedState:
             ),
             aux_heat=(
                 previous.aux_heat if 0x6C01 not in self.properties else self.aux_heat
+            ),
+            self_clean=(
+                previous.self_clean
+                if 0x1201 not in self.properties
+                else self.self_clean
             ),
             fault_active=(
                 previous.fault_active
@@ -905,6 +940,9 @@ def decode_confirmed_state(frame: bytes | bytearray | memoryview) -> ConfirmedSt
         aux_heat=_decode_boolean_property(
             properties, 0x6C01, label="Auxiliary Heat"
         ),
+        self_clean=_decode_boolean_property(
+            properties, 0x1201, label="self-clean", on_bytes=b"\x00\x00\x01"
+        ),
         fault_active=fault_active,
         error_code=error_code,
         run_forbidden=run_forbidden,
@@ -1081,6 +1119,7 @@ def _resolve_command(
         or intent.nanoe is not None
         or intent.illumination is not None
         or intent.aux_heat is not None
+        or intent.self_clean is not None
     )
     power = intent.power
     if power is None and active_power_intent:
@@ -1124,7 +1163,9 @@ def _resolve_command(
     ):
         effective_mode = HvacMode.FAN_ONLY
 
-    if intent.power is not None:
+    if intent.self_clean is not None:
+        effective_power = False
+    elif intent.power is not None:
         effective_power: bool | None = intent.power
     elif (
         parsed_mode is not None
@@ -1164,6 +1205,7 @@ def _encode_resolved_command(
     confirmed_alone_nanoe: bool | None = None,
     confirmed_aux_heat: bool | None = None,
     confirmed_moist_cool: bool | None = None,
+    confirmed_self_clean: bool | None = None,
     beep: bool = False,
 ) -> PlannedCommand:
     properties: list[bytes] = []
@@ -1183,6 +1225,7 @@ def _encode_resolved_command(
         expected_nanoe = confirmed_nanoe
     expected_power = intent.power
     expected_aux_heat = intent.aux_heat
+    expected_self_clean = intent.self_clean
     expected_preset = intent.preset
 
     if ctx.nanoe_only:
@@ -1419,6 +1462,14 @@ def _encode_resolved_command(
         )
     if intent.aux_heat is not None:
         _set_tlv(properties, 0x6C01, b"\x01" if intent.aux_heat else b"\x00")
+    if intent.self_clean is not None:
+        _set_tlv(
+            properties,
+            0x1201,
+            b"\x00\x00\x01" if intent.self_clean else b"\x00\x00\x00",
+        )
+        expected_power = False
+        expected_self_clean = intent.self_clean
 
     if ctx.parsed_preset not in (None, PresetMode.NONE):
         if ctx.parsed_fan is not None and ctx.parsed_preset != PresetMode.SLEEP:
@@ -1463,6 +1514,13 @@ def _encode_resolved_command(
     ):
         expected_aux_heat = confirmed_aux_heat
 
+    if (
+        expected_self_clean is None
+        and confirmed_self_clean is True
+        and (expected_power is True or resulting_power is True)
+    ):
+        expected_self_clean = False
+
     readback_epcs: set[int] = set()
     if intent.aux_heat is not None or ctx.parsed_preset in (
         PresetMode.BOOST,
@@ -1486,6 +1544,7 @@ def _encode_resolved_command(
             alone_nanoe=expected_alone_nanoe,
             illumination=expected_illumination,
             aux_heat=expected_aux_heat,
+            self_clean=expected_self_clean,
         ),
         readback_epcs=frozenset(readback_epcs),
     )
@@ -1547,6 +1606,8 @@ def plan_command(
         raise ProtocolError("panel illumination is not supported")
     if intent.aux_heat is not None and not capabilities.supports_aux_heat:
         raise ProtocolError("Auxiliary Heat is not supported")
+    if intent.self_clean is not None and not capabilities.supports_self_clean:
+        raise ProtocolError("Internal Self-Clean is not supported")
     if intent.fan is not None and intent.fan not in capabilities.fan_modes:
         raise ProtocolError(f"unsupported fan mode: {intent.fan!r}")
     if (
@@ -1608,6 +1669,7 @@ def plan_command(
         confirmed_alone_nanoe=confirmed_state.alone_nanoe,
         confirmed_aux_heat=confirmed_state.aux_heat,
         confirmed_moist_cool=confirmed_state.moist_cool,
+        confirmed_self_clean=confirmed_state.self_clean,
         beep=beep,
     )
 
