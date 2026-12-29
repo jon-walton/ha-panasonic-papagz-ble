@@ -3,47 +3,26 @@
 set -euo pipefail
 
 REPOSITORY="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-ENV_FILE="${PAPAGZ_DEPLOY_ENV_FILE:-${REPOSITORY}/.env}"
 SOURCE_DIR="${REPOSITORY}/custom_components/panasonic_papagz_ble"
+HA_SCRIPT_ACTION="deployment failed"
 
-fail() {
-    printf 'deployment failed: %s\n' "$*" >&2
-    exit 1
-}
-
-if [[ ! -f "$ENV_FILE" ]]; then
-    fail "PAPAGZ deployment environment file is missing: $ENV_FILE (copy .env.example to .env)"
-fi
-
-# Do not allow a shell environment or a caller's exported variables to supply a
-# host, user, or config path that is absent from the explicit local config file.
-unset HA_HOST HA_USER HA_CONFIG_DIR
-# shellcheck disable=SC1090
-source "$ENV_FILE"
-
-if [[ -z "${HA_HOST:-}" ]]; then
-    fail "HA_HOST is required in the local deployment environment"
-fi
-if [[ -z "${HA_USER:-}" ]]; then
-    fail "HA_USER is required in the local deployment environment"
-fi
-if [[ -z "${HA_CONFIG_DIR:-}" ]]; then
-    fail "HA_CONFIG_DIR is required in the local deployment environment"
-fi
-
-while [[ "$HA_CONFIG_DIR" == */ && "$HA_CONFIG_DIR" != "/" ]]; do
-    HA_CONFIG_DIR="${HA_CONFIG_DIR%/}"
+RESTART_HA=1
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --no-restart)
+            RESTART_HA=0
+            shift
+            ;;
+        *)
+            printf 'deployment failed: unknown argument: %s\n' "$1" >&2
+            exit 1
+            ;;
+    esac
 done
 
-if [[ ! "$HA_HOST" =~ ^[A-Za-z0-9._:-]+$ ]]; then
-    fail "HA_HOST is unsafe: $HA_HOST"
-fi
-if [[ ! "$HA_USER" =~ ^[A-Za-z0-9._-]+$ ]]; then
-    fail "HA_USER is unsafe: $HA_USER"
-fi
-if [[ ! "$HA_CONFIG_DIR" =~ ^/[A-Za-z0-9/._+-]+$ || "$HA_CONFIG_DIR" == "/" ]]; then
-    fail "HA_CONFIG_DIR is unsafe: $HA_CONFIG_DIR"
-fi
+# shellcheck source=scripts/_ha_env.sh
+source "${REPOSITORY}/scripts/_ha_env.sh"
+load_ha_env "$REPOSITORY"
 
 for command in ssh rsync; do
     command -v "$command" >/dev/null 2>&1 || fail "$command is required"
@@ -51,8 +30,6 @@ done
 
 CUSTOM_COMPONENTS_DIR="${HA_CONFIG_DIR}/custom_components"
 DESTINATION_DIR="${CUSTOM_COMPONENTS_DIR}/panasonic_papagz_ble"
-REMOTE="${HA_USER}@${HA_HOST}"
-SSH_OPTIONS=(-o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10)
 
 printf 'Deploying %s to %s:%s\n' "$SOURCE_DIR/" "$REMOTE" "$DESTINATION_DIR/"
 ssh "${SSH_OPTIONS[@]}" "$REMOTE" "mkdir -p -- ${CUSTOM_COMPONENTS_DIR}"
@@ -60,4 +37,10 @@ rsync -az --delete -e "ssh ${SSH_OPTIONS[*]}" -- \
     "$SOURCE_DIR/" \
     "$REMOTE:$DESTINATION_DIR/"
 
-printf 'Deployed Panasonic PAPAGZ BLE integration only. Restart Home Assistant when code changed.\n'
+if [[ "$RESTART_HA" -eq 1 ]]; then
+    printf 'Restarting Home Assistant Core on %s...\n' "$REMOTE"
+    ssh "${SSH_OPTIONS[@]}" "$REMOTE" "ha core restart"
+    printf 'Deployed Panasonic PAPAGZ BLE integration and triggered Home Assistant restart.\n'
+else
+    printf 'Deployed Panasonic PAPAGZ BLE integration only (--no-restart; restart Home Assistant when code changed).\n'
+fi

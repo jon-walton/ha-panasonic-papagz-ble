@@ -73,6 +73,11 @@ async def async_discover_papagz(
     deadline = asyncio.get_running_loop().time() + timeout
     try:
         while True:
+            try:
+                yield queue.get_nowait()
+                continue
+            except asyncio.QueueEmpty:
+                pass
             remaining = deadline - asyncio.get_running_loop().time()
             if remaining <= 0:
                 return

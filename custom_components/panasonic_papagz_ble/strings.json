@@ -1,18 +1,92 @@
 {
   "entity": {
+    "climate": {
+      "papagz": {
+        "state_attributes": {
+          "preset_mode": {
+            "state": {
+              "none": "None",
+              "boost": "Powerful",
+              "sleep": "Sleep",
+              "moist_cool": "Comfort Cool"
+            }
+          },
+          "fan_mode": {
+            "state": {
+              "auto": "Auto",
+              "quiet": "Quiet",
+              "low": "Low",
+              "medium": "Medium",
+              "high": "High",
+              "turbo": "Turbo"
+            }
+          },
+          "swing_mode": {
+            "state": {
+              "auto": "Auto",
+              "swing": "Swing",
+              "pos_1": "Position 1",
+              "pos_2": "Position 2",
+              "pos_3": "Position 3",
+              "pos_4": "Position 4",
+              "pos_5": "Position 5",
+              "stop": "Stop"
+            }
+          },
+          "swing_horizontal_mode": {
+            "state": {
+              "auto": "Auto",
+              "swing": "Swing",
+              "center": "Center",
+              "far_left": "Far left",
+              "mid_left": "Mid left",
+              "mid_right": "Mid right",
+              "far_right": "Far right",
+              "wide": "Wide",
+              "stop": "Stop"
+            }
+          }
+        }
+      }
+    },
     "button": {
       "rescan": {
         "name": "Rescan BLE route"
+      }
+    },
+    "switch": {
+      "nanoex": {
+        "name": "nanoeX"
+      },
+      "illumination": {
+        "name": "Panel illumination"
+      },
+      "aux_heat": {
+        "name": "Auxiliary Heat"
+      }
+    },
+    "binary_sensor": {
+      "fault": {
+        "name": "Fault"
+      }
+    },
+    "sensor": {
+      "fault_code": {
+        "name": "Fault code"
+      },
+      "humidity": {
+        "name": "Humidity"
       }
     }
   },
   "options": {
     "step": {
       "init": {
-        "title": "Command feedback",
-        "description": "Choose whether this air conditioner beeps when Home Assistant sends a command. Other air conditioners keep their own setting.",
+        "title": "Commands and diagnostics",
+        "description": "Configure this air conditioner independently. Protocol diagnostics is off by default and adds device-identifying raw EPC values to diagnostics downloads only; changing either option sends no BLE command.",
         "data": {
-          "beep_on_command": "Beep when sending a command"
+          "beep_on_command": "Beep when sending a command",
+          "protocol_diagnostics": "Enable protocol diagnostics"
         }
       }
     }

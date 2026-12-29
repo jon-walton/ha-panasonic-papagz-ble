@@ -5,7 +5,7 @@ This module deliberately has no Home Assistant or Bluetooth-library imports.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 import json
 import re
@@ -20,6 +20,10 @@ class MalformedFrameError(ProtocolError):
     """A frame cannot be decoded because its wire representation is invalid."""
 
 
+class IncompleteStateError(ProtocolError):
+    """A structurally valid A1 fragment omits required confirmed-state fields."""
+
+
 class HvacMode(StrEnum):
     """Confirmed air-conditioner running mode."""
 
@@ -31,16 +35,31 @@ class HvacMode(StrEnum):
 
 
 class FanMode(StrEnum):
-    """Confirmed fan output."""
+    """Stable public fan output, normalized from protocol-specific steps."""
 
     AUTO = "auto"
     QUIET = "quiet"
-    VOLUME_1 = "vol_1"
-    VOLUME_1_1 = "vol_1_1"
-    VOLUME_2 = "vol_2"
-    VOLUME_2_1 = "vol_2_1"
-    VOLUME_3 = "vol_3"
-    VOLUME_4 = "vol_4"
+    LOW = "low"
+    MEDIUM = "medium"
+    HIGH = "high"
+    TURBO = "turbo"
+
+    # Backward-compatible protocol-era aliases. New code uses the public names.
+    VOLUME_1 = LOW
+    VOLUME_1_1 = LOW
+    VOLUME_2 = MEDIUM
+    VOLUME_2_1 = MEDIUM
+    VOLUME_3 = HIGH
+    VOLUME_4 = TURBO
+
+
+class PresetMode(StrEnum):
+    """Stable public PAPAGZ comfort presets."""
+
+    NONE = "none"
+    BOOST = "boost"
+    SLEEP = "sleep"
+    MOIST_COOL = "moist_cool"
 
 
 class VanePosition(StrEnum):
@@ -86,43 +105,210 @@ class CommandIntent:
     power: bool | None = None
     mode: HvacMode | None = None
     target_temperature: int | float | None = None
+    fan: FanMode | None = None
+    vertical_vane: VanePosition | None = None
+    horizontal_vane: VanePosition | None = None
+    preset: PresetMode | None = None
+    nanoe: bool | None = None
+    alone_nanoe: bool | None = None
+    illumination: bool | None = None
+    aux_heat: bool | None = None
 
     def merged(
         self,
+        other: CommandIntent | None = None,
         *,
         power: bool | None = None,
         mode: HvacMode | None = None,
         target_temperature: int | float | None = None,
+        fan: FanMode | None = None,
+        vertical_vane: VanePosition | None = None,
+        horizontal_vane: VanePosition | None = None,
+        preset: PresetMode | None = None,
+        nanoe: bool | None = None,
+        alone_nanoe: bool | None = None,
+        illumination: bool | None = None,
+        aux_heat: bool | None = None,
     ) -> CommandIntent:
         """Apply later intent, allowing off to supersede active fields."""
 
+        if other is not None:
+            power = other.power if power is None else power
+            mode = other.mode if mode is None else mode
+            target_temperature = (
+                other.target_temperature
+                if target_temperature is None
+                else target_temperature
+            )
+            fan = other.fan if fan is None else fan
+            vertical_vane = (
+                other.vertical_vane if vertical_vane is None else vertical_vane
+            )
+            horizontal_vane = (
+                other.horizontal_vane
+                if horizontal_vane is None
+                else horizontal_vane
+            )
+            preset = other.preset if preset is None else preset
+            nanoe = other.nanoe if nanoe is None else nanoe
+            alone_nanoe = (
+                other.alone_nanoe if alone_nanoe is None else alone_nanoe
+            )
+            illumination = (
+                other.illumination if illumination is None else illumination
+            )
+            aux_heat = other.aux_heat if aux_heat is None else aux_heat
+
         if power is False:
-            return CommandIntent(power=False)
+            return CommandIntent(
+                power=False,
+                vertical_vane=vertical_vane or self.vertical_vane,
+                horizontal_vane=horizontal_vane or self.horizontal_vane,
+                preset=(
+                    PresetMode.NONE
+                    if preset == PresetMode.NONE
+                    or self.preset == PresetMode.NONE
+                    else None
+                ),
+                nanoe=nanoe,
+                alone_nanoe=alone_nanoe,
+                illumination=(
+                    illumination if illumination is not None else self.illumination
+                ),
+                aux_heat=aux_heat,
+            )
+        active_fields = (
+            mode is not None
+            or target_temperature is not None
+            or preset in (PresetMode.SLEEP, PresetMode.MOIST_COOL)
+        )
+        next_power = (
+            True
+            if active_fields
+            else power
+            if power is not None
+            else None
+            if self.power is False and nanoe is True
+            else self.power
+        )
         return CommandIntent(
-            power=(
-                True
-                if mode is not None or target_temperature is not None
-                else self.power if power is None else power
-            ),
+            power=next_power,
             mode=mode if mode is not None else self.mode,
             target_temperature=(
                 target_temperature
                 if target_temperature is not None
                 else self.target_temperature
             ),
+            fan=fan if fan is not None else self.fan,
+            vertical_vane=(
+                vertical_vane
+                if vertical_vane is not None
+                else self.vertical_vane
+            ),
+            horizontal_vane=(
+                horizontal_vane
+                if horizontal_vane is not None
+                else self.horizontal_vane
+            ),
+            preset=preset if preset is not None else self.preset,
+            nanoe=nanoe if nanoe is not None else self.nanoe,
+            alone_nanoe=(
+                alone_nanoe if alone_nanoe is not None else self.alone_nanoe
+            ),
+            illumination=(
+                illumination if illumination is not None else self.illumination
+            ),
+            aux_heat=aux_heat if aux_heat is not None else self.aux_heat,
         )
 
-    def matches(self, state: ConfirmedState) -> bool:
+    def describe_mismatches(
+        self,
+        state: ConfirmedState,
+        *,
+        allow_omitted_epcs: frozenset[int] = frozenset(),
+    ) -> list[str]:
+        """Return human-readable mismatches between declared intent and state."""
+
+        mismatches: list[str] = []
+        if self.power is not None and state.power is not self.power:
+            mismatches.append(f"power (expected={self.power}, got={state.power})")
+        if self.mode is not None and state.mode != self.mode:
+            expected_mode = self.mode.value if hasattr(self.mode, "value") else self.mode
+            actual_mode = state.mode.value if hasattr(state.mode, "value") else state.mode
+            mismatches.append(f"mode (expected={expected_mode}, got={actual_mode})")
+        if (
+            self.target_temperature is not None
+            and state.target_temperature != float(self.target_temperature)
+        ):
+            mismatches.append(
+                f"target_temperature (expected={float(self.target_temperature)}, "
+                f"got={state.target_temperature})"
+            )
+        if self.fan is not None and state.fan != self.fan:
+            mismatches.append(f"fan (expected={self.fan}, got={state.fan})")
+        if (
+            self.vertical_vane is not None
+            and state.vertical_vane != self.vertical_vane
+        ):
+            mismatches.append(
+                f"vertical_vane (expected={self.vertical_vane}, got={state.vertical_vane})"
+            )
+        if (
+            self.horizontal_vane is not None
+            and state.horizontal_vane != self.horizontal_vane
+        ):
+            mismatches.append(
+                f"horizontal_vane (expected={self.horizontal_vane}, "
+                f"got={state.horizontal_vane})"
+            )
+        if self.preset is not None and state.preset_mode != self.preset:
+            mismatches.append(
+                f"preset (expected={self.preset}, got={state.preset_mode})"
+            )
+        if self.nanoe is not None and state.nanoe != self.nanoe:
+            mismatches.append(f"nanoe (expected={self.nanoe}, got={state.nanoe})")
+        if self.alone_nanoe is not None and state.alone_nanoe != self.alone_nanoe:
+            mismatches.append(
+                f"alone_nanoe (expected={self.alone_nanoe}, got={state.alone_nanoe})"
+            )
+        if (
+            self.illumination is not None
+            and not (0xC101 not in state.properties and 0xC101 in allow_omitted_epcs)
+            and state.illumination != self.illumination
+        ):
+            mismatches.append(
+                f"illumination (expected={self.illumination}, got={state.illumination})"
+            )
+        if (
+            self.aux_heat is not None
+            and not (0x6C01 not in state.properties and 0x6C01 in allow_omitted_epcs)
+            and state.aux_heat != self.aux_heat
+        ):
+            mismatches.append(
+                f"aux_heat (expected={self.aux_heat}, got={state.aux_heat})"
+            )
+        return mismatches
+
+    def matches(
+        self,
+        state: ConfirmedState,
+        *,
+        allow_omitted_epcs: frozenset[int] = frozenset(),
+    ) -> bool:
         """Return whether confirmed state satisfies every declared field."""
 
-        return (
-            (self.power is None or state.power is self.power)
-            and (self.mode is None or state.mode == self.mode)
-            and (
-                self.target_temperature is None
-                or state.target_temperature == float(self.target_temperature)
-            )
+        return not self.describe_mismatches(
+            state, allow_omitted_epcs=allow_omitted_epcs
         )
+
+
+@dataclass(frozen=True)
+class PlannedCommand:
+    """Validated outgoing command frame paired with its expected readback."""
+
+    frame: bytes
+    expected: CommandIntent
+    readback_epcs: frozenset[int] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -137,12 +323,100 @@ class Capabilities:
     supports_fresh_air: bool
     supports_nanoe: bool
     supports_moist_cool: bool
-    supports_powerful: bool
+    supports_strong_cool: bool
+    supports_strong_heat: bool
     supports_sleep: bool
     supports_self_clean: bool
     supports_illumination: bool
     supports_sterilization: bool
     supports_aux_heat: bool
+
+    @property
+    def fan_modes(self) -> tuple[FanMode, ...]:
+        """Return public fan choices supported by the declared scale."""
+
+        if not self.long_fan_scale:
+            # The capability bit identifies a short scale, but the available
+            # evidence does not establish its public-to-wire mapping.
+            return ()
+        return (
+            FanMode.AUTO,
+            FanMode.QUIET,
+            FanMode.LOW,
+            FanMode.MEDIUM,
+            FanMode.HIGH,
+            FanMode.TURBO,
+        )
+
+    @property
+    def vertical_vane_modes(self) -> tuple[VanePosition, ...]:
+        """Return vertical vane choices supported by the capability set."""
+
+        modes = (VanePosition.AUTO, VanePosition.SWING)
+        if self.has_vertical_vane_positions:
+            modes += (
+                VanePosition.POS_1,
+                VanePosition.POS_2,
+                VanePosition.POS_3,
+                VanePosition.POS_4,
+                VanePosition.POS_5,
+            )
+        return modes + (VanePosition.STOP,)
+
+    @property
+    def horizontal_vane_modes(self) -> tuple[VanePosition, ...]:
+        """Return horizontal vane choices, or none if the dimension is absent."""
+
+        horizontal_bits = _binary_octet(self.values[1])[2:4]
+        if horizontal_bits == "00":
+            return ()
+        modes = (VanePosition.AUTO, VanePosition.SWING)
+        if self.has_horizontal_vane_positions:
+            modes += (
+                VanePosition.CENTER,
+                VanePosition.FAR_LEFT,
+                VanePosition.MID_LEFT,
+                VanePosition.MID_RIGHT,
+                VanePosition.FAR_RIGHT,
+                VanePosition.WIDE,
+            )
+        return modes + (VanePosition.STOP,)
+
+    @property
+    def supports_powerful(self) -> bool:
+        """Return whether either mode-specific powerful operation is supported."""
+
+        return self.supports_strong_cool or self.supports_strong_heat
+
+    @property
+    def preset_modes(self) -> tuple[PresetMode, ...]:
+        """Return public comfort presets supplied by the capability set."""
+
+        return self.preset_modes_for_mode(None)
+
+    def preset_modes_for_mode(
+        self, mode: HvacMode | None
+    ) -> tuple[PresetMode, ...]:
+        """Return presets available in the confirmed running mode."""
+
+        modes = [PresetMode.NONE]
+        supports_boost = (
+            self.supports_powerful
+            if mode is None
+            else (
+                mode == HvacMode.COOL
+                and self.supports_strong_cool
+                or mode == HvacMode.HEAT
+                and self.supports_strong_heat
+            )
+        )
+        if supports_boost:
+            modes.append(PresetMode.BOOST)
+        if self.supports_sleep:
+            modes.append(PresetMode.SLEEP)
+        if self.supports_moist_cool:
+            modes.append(PresetMode.MOIST_COOL)
+        return tuple(modes)
 
     def decode_temperature(self, raw: int | float) -> float:
         """Scale a raw WARN_SET value using the declared temperature step."""
@@ -160,11 +434,93 @@ class ConfirmedState:
     fan: FanMode
     vertical_vane: VanePosition
     horizontal_vane: VanePosition
+    boost: bool | None
+    sleep: bool | None
+    moist_cool: bool | None
+    nanoe: bool | None
+    alone_nanoe: bool | None
+    illumination: bool | None
+    aux_heat: bool | None
     fault_active: bool | None
     error_code: str | None
     run_forbidden: int | None
+    humidity: int | None
     properties: dict[int, bytes]
     unknown_properties: dict[int, bytes]
+
+    @property
+    def preset_mode(self) -> PresetMode:
+        """Return one deterministic public preset for potentially conflicting bits."""
+
+        if self.sleep:
+            return PresetMode.SLEEP
+        if self.moist_cool:
+            return PresetMode.MOIST_COOL
+        if self.boost:
+            return PresetMode.BOOST
+        return PresetMode.NONE
+
+    def with_retained_preset_bits(
+        self, previous: ConfirmedState | None
+    ) -> ConfirmedState:
+        """Retain omitted preset bits without synthesizing raw EPC properties."""
+
+        if previous is None:
+            return self
+        return replace(
+            self,
+            boost=previous.boost if 0x6F01 not in self.properties else self.boost,
+            sleep=previous.sleep if 0x6D01 not in self.properties else self.sleep,
+            moist_cool=(
+                previous.moist_cool
+                if 0x6E01 not in self.properties
+                else self.moist_cool
+            ),
+        )
+
+    def with_retained_optional_state(
+        self, previous: ConfirmedState | None
+    ) -> ConfirmedState:
+        """Retain omitted optional EPC fields without synthesizing raw properties."""
+
+        if previous is None:
+            return self
+        retained = self.with_retained_preset_bits(previous)
+        return replace(
+            retained,
+            nanoe=previous.nanoe if 0xF201 not in self.properties else self.nanoe,
+            alone_nanoe=(
+                previous.alone_nanoe
+                if 0xC401 not in self.properties
+                else self.alone_nanoe
+            ),
+            illumination=(
+                previous.illumination
+                if 0xC101 not in self.properties
+                else self.illumination
+            ),
+            aux_heat=(
+                previous.aux_heat if 0x6C01 not in self.properties else self.aux_heat
+            ),
+            fault_active=(
+                previous.fault_active
+                if 0x8800 not in self.properties
+                else self.fault_active
+            ),
+            error_code=(
+                previous.error_code
+                if 0x8400 not in self.properties
+                else self.error_code
+            ),
+            run_forbidden=(
+                previous.run_forbidden
+                if 0x8400 not in self.properties
+                else self.run_forbidden
+            ),
+            humidity=(
+                previous.humidity if 0x7A01 not in self.properties else self.humidity
+            ),
+        )
 
 
 _DEVID_PATTERN = re.compile(
@@ -227,7 +583,8 @@ def decode_capabilities(payload: str | bytes | bytearray | memoryview) -> Capabi
         supports_fresh_air=b1[4:6] != "00",
         supports_nanoe=b1[6] == "1",
         supports_moist_cool=b1[7] == "1",
-        supports_powerful=b2[0] == "1" or b2[1] == "1",
+        supports_strong_cool=b2[0] == "1",
+        supports_strong_heat=b2[1] == "1",
         supports_sleep=b2[2] == "1" or b2[3] == "1",
         supports_self_clean=b2[5] == "1",
         supports_illumination=b3[2] == "1",
@@ -246,12 +603,12 @@ _HVAC_MODES = {
 _FAN_MODES = {
     0x41: FanMode.AUTO,
     0x31: FanMode.QUIET,
-    0x32: FanMode.VOLUME_1,
-    0x33: FanMode.VOLUME_1_1,
-    0x34: FanMode.VOLUME_2,
-    0x35: FanMode.VOLUME_2_1,
-    0x36: FanMode.VOLUME_3,
-    0x37: FanMode.VOLUME_4,
+    0x32: FanMode.LOW,
+    0x33: FanMode.LOW,
+    0x34: FanMode.MEDIUM,
+    0x35: FanMode.MEDIUM,
+    0x36: FanMode.HIGH,
+    0x37: FanMode.TURBO,
 }
 _VERTICAL_VANE = {
     0x40: VanePosition.STOP,
@@ -274,7 +631,47 @@ _HORIZONTAL_VANE = {
     0x41: VanePosition.FAR_RIGHT,
     0x61: VanePosition.WIDE,
 }
-_KNOWN_STATE_EPCS = {0x8000, 0xB000, 0xB300, 0xA000, 0xF401, 0x0D01, 0x8800, 0x8400}
+_KNOWN_STATE_EPCS = {
+    0x0D01,
+    0x1201,
+    0x1401,
+    0x1E01,
+    0x1F01,
+    0x6501,
+    0x6A01,
+    0x6B01,
+    0x6C01,
+    0x6D01,
+    0x6E01,
+    0x6F01,
+    0x7501,
+    0x7601,
+    0x7901,
+    0x7A01,
+    0x7B01,
+    0x7F01,
+    0x8000,
+    0x8400,
+    0x8800,
+    0xA000,
+    0xB000,
+    0xB300,
+    0xC001,
+    0xC101,
+    0xC401,
+    0xC501,
+    0xC601,
+    0xC701,
+    0xC801,
+    0xC901,
+    0xCA01,
+    0xCC01,
+    0xCD01,
+    0xCE01,
+    0xCF01,
+    0xF201,
+    0xF401,
+}
 
 
 def _decode_tlvs(payload: bytes, declared_count: int) -> dict[int, bytes]:
@@ -307,10 +704,12 @@ def _decode_tlvs(payload: bytes, declared_count: int) -> dict[int, bytes]:
     return properties
 
 
-def _property_byte(properties: dict[int, bytes], epc: int, label: str) -> int:
+def _optional_property_byte(
+    properties: dict[int, bytes], epc: int, label: str
+) -> int | None:
     value = properties.get(epc)
     if value is None:
-        raise MalformedFrameError(f"required {label} property 0x{epc:04X} is missing")
+        return None
     if len(value) != 1:
         raise MalformedFrameError(
             f"{label} property 0x{epc:04X} must be 1 byte, got {len(value)}"
@@ -361,33 +760,155 @@ def _decode_diagnostics(properties: dict[int, bytes]) -> tuple[bool | None, str 
     return fault_active, error_code, error_value[9]
 
 
+def _decode_preset_bit(properties: dict[int, bytes], epc: int) -> bool | None:
+    value = properties.get(epc)
+    if value is None:
+        return None
+    if len(value) != 1:
+        raise MalformedFrameError(
+            f"preset property 0x{epc:04X} must be 1 byte, got {len(value)}"
+        )
+    if value[0] not in (0, 1):
+        raise MalformedFrameError(
+            f"preset property 0x{epc:04X} has unsupported value 0x{value[0]:02X}"
+        )
+    return value[0] == 1
+
+
+def _decode_boolean_property(
+    properties: dict[int, bytes], epc: int, *, label: str, on_bytes: bytes = b"\x01"
+) -> bool | None:
+    """Decode a feature EPC without synthesizing state from another property."""
+
+    value = properties.get(epc)
+    if value is None:
+        return None
+    if len(value) != len(on_bytes):
+        raise MalformedFrameError(
+            f"{label} property 0x{epc:04X} must be {len(on_bytes)} byte"
+            f"{'s' if len(on_bytes) != 1 else ''}, got {len(value)}"
+        )
+    if value == on_bytes:
+        return True
+    if value == bytes(len(on_bytes)):
+        return False
+    return None
+
+
+def _decode_illumination(properties: dict[int, bytes]) -> bool | None:
+    value = properties.get(0xC101)
+    if value is None:
+        return None
+    if len(value) != 1:
+        raise MalformedFrameError(
+            f"illumination property 0xC101 must be 1 byte, got {len(value)}"
+        )
+    if value[0] == 0:
+        return True
+    if value[0] == 1:
+        return False
+    return None
+
+
+def _decode_humidity(properties: dict[int, bytes]) -> int | None:
+    value = properties.get(0x7A01)
+    if value is None:
+        return None
+    if len(value) != 1:
+        raise MalformedFrameError(
+            f"humidity property 0x7A01 must be 1 byte, got {len(value)}"
+        )
+    raw = value[0]
+    if raw == 0xFF:
+        return None
+    if raw > 100:
+        raise MalformedFrameError(
+            f"humidity property 0x7A01 has unsupported value 0x{raw:02X}"
+        )
+    return raw
+
+
 def decode_confirmed_state(frame: bytes | bytearray | memoryview) -> ConfirmedState:
     """Decode a complete confirmed-state (``0xA1``) indication."""
 
     raw = bytes(frame)
     payload = _require_header(raw, 0xA1, "A1")
     properties = _decode_tlvs(payload, raw[2])
-    power_raw = _property_byte(properties, 0x8000, "power")
-    if power_raw not in (0x30, 0x31):
+    required_fields = (
+        (0x8000, "power"),
+        (0xB000, "mode"),
+        (0xB300, "target-temperature"),
+        (0xA000, "fan"),
+        (0xF401, "vertical-vane"),
+        (0x0D01, "horizontal-vane"),
+    )
+    required_raw = {
+        epc: _optional_property_byte(properties, epc, label)
+        for epc, label in required_fields
+    }
+    missing = [
+        f"{label} 0x{epc:04X}"
+        for epc, label in required_fields
+        if required_raw[epc] is None
+    ]
+
+    power_raw = required_raw[0x8000]
+    if power_raw is not None and power_raw not in (0x30, 0x31):
         raise MalformedFrameError(f"power property 0x8000 has unsupported value 0x{power_raw:02X}")
-    mode_raw = _property_byte(properties, 0xB000, "mode")
-    temperature_raw = _property_byte(properties, 0xB300, "target-temperature")
-    fan_raw = _property_byte(properties, 0xA000, "fan")
-    vertical_raw = _property_byte(properties, 0xF401, "vertical-vane")
-    horizontal_raw = _property_byte(properties, 0x0D01, "horizontal-vane")
+    mode_raw = required_raw[0xB000]
+    if mode_raw is not None:
+        mode = _mapped_property(_HVAC_MODES, mode_raw, "mode", 0xB000)
+    fan_raw = required_raw[0xA000]
+    if fan_raw is not None:
+        fan = _mapped_property(_FAN_MODES, fan_raw, "fan", 0xA000)
+    vertical_raw = required_raw[0xF401]
+    if vertical_raw is not None:
+        vertical_vane = _mapped_property(
+            _VERTICAL_VANE, vertical_raw, "vertical-vane", 0xF401
+        )
+    horizontal_raw = required_raw[0x0D01]
+    if horizontal_raw is not None:
+        horizontal_vane = _mapped_property(
+            _HORIZONTAL_VANE, horizontal_raw, "horizontal-vane", 0x0D01
+        )
     fault_active, error_code, run_forbidden = _decode_diagnostics(properties)
+    if missing:
+        raise IncompleteStateError(
+            "A1 confirmed-state fragment is missing required properties: "
+            + ", ".join(missing)
+        )
+
+    assert power_raw is not None
+    assert mode_raw is not None
+    temperature_raw = required_raw[0xB300]
+    assert temperature_raw is not None
+    assert fan_raw is not None
+    assert vertical_raw is not None
+    assert horizontal_raw is not None
     return ConfirmedState(
         power=power_raw == 0x30,
-        mode=_mapped_property(_HVAC_MODES, mode_raw, "mode", 0xB000),
+        mode=mode,
         target_temperature=float(temperature_raw),
-        fan=_mapped_property(_FAN_MODES, fan_raw, "fan", 0xA000),
-        vertical_vane=_mapped_property(_VERTICAL_VANE, vertical_raw, "vertical-vane", 0xF401),
-        horizontal_vane=_mapped_property(
-            _HORIZONTAL_VANE, horizontal_raw, "horizontal-vane", 0x0D01
+        fan=fan,
+        vertical_vane=vertical_vane,
+        horizontal_vane=horizontal_vane,
+        boost=_decode_preset_bit(properties, 0x6F01),
+        sleep=_decode_preset_bit(properties, 0x6D01),
+        moist_cool=_decode_preset_bit(properties, 0x6E01),
+        nanoe=_decode_boolean_property(
+            properties, 0xF201, label="nanoeX", on_bytes=b"\x20\x00"
+        ),
+        alone_nanoe=_decode_boolean_property(
+            properties, 0xC401, label="standalone nanoeX"
+        ),
+        illumination=_decode_illumination(properties),
+        aux_heat=_decode_boolean_property(
+            properties, 0x6C01, label="Auxiliary Heat"
         ),
         fault_active=fault_active,
         error_code=error_code,
         run_forbidden=run_forbidden,
+        humidity=_decode_humidity(properties),
         properties=properties,
         unknown_properties={
             epc: value for epc, value in properties.items() if epc not in _KNOWN_STATE_EPCS
@@ -402,6 +923,16 @@ _HVAC_MODE_BYTES = {
     HvacMode.DRY: 0x44,
     HvacMode.FAN_ONLY: 0x45,
 }
+_FAN_MODE_BYTES = {
+    FanMode.AUTO: 0x41,
+    FanMode.QUIET: 0x31,
+    FanMode.LOW: 0x32,
+    FanMode.MEDIUM: 0x34,
+    FanMode.HIGH: 0x36,
+    FanMode.TURBO: 0x37,
+}
+_VERTICAL_VANE_BYTES = {value: key for key, value in _VERTICAL_VANE.items()}
+_HORIZONTAL_VANE_BYTES = {value: key for key, value in _HORIZONTAL_VANE.items()}
 
 
 def _tlv(epc: int, value: bytes) -> bytes:
@@ -410,18 +941,44 @@ def _tlv(epc: int, value: bytes) -> bytes:
     return epc.to_bytes(2, "big") + bytes((len(value),)) + value
 
 
-def encode_command(
+def _set_tlv(properties: list[bytes], epc: int, value: bytes) -> None:
+    """Set one EPC in command order, replacing a compound command's default."""
+
+    replacement = _tlv(epc, value)
+    for index, property_tlv in enumerate(properties):
+        if int.from_bytes(property_tlv[:2], "big") == epc:
+            properties[index] = replacement
+            return
+    properties.append(replacement)
+
+
+@dataclass(frozen=True)
+class _ResolvedCommand:
+    """Validated, normalized command fields shared by encoding and planning."""
+
+    parsed_mode: HvacMode | None
+    parsed_preset: PresetMode | None
+    parsed_fan: FanMode | None
+    parsed_vertical: VanePosition | None
+    parsed_horizontal: VanePosition | None
+    preset_mode: HvacMode | None
+    encoded_temperature: int | float | None
+    temperature_raw: int | None
+    active_power_intent: bool
+    power: bool | None
+    nanoe_only: bool
+    effective_mode: HvacMode | None
+    effective_power: bool | None
+
+
+def _resolve_command(
     intent: CommandIntent,
     *,
-    confirmed_target_temperature: int | float | None = None,
-    beep: bool = False,
-) -> bytes:
-    """Encode one cohesive intent as a complete ``0xA0`` command frame.
-
-    Mode or temperature intent implicitly includes power-on, matching the verified
-    compound command pattern. This function is pure wire encoding; no I/O is done.
-    """
-
+    confirmed_power: bool | None,
+    confirmed_mode: HvacMode | None,
+    confirmed_target_temperature: int | float | None,
+    confirmed_alone_nanoe: bool | None,
+) -> _ResolvedCommand:
     parsed_mode: HvacMode | None = None
     if intent.mode is not None:
         try:
@@ -429,7 +986,62 @@ def encode_command(
         except ValueError as exc:
             raise ProtocolError(f"unsupported HVAC mode: {intent.mode!r}") from exc
 
+    parsed_preset: PresetMode | None = None
+    if intent.preset is not None:
+        try:
+            parsed_preset = PresetMode(intent.preset)
+        except ValueError as exc:
+            raise ProtocolError(f"unsupported preset mode: {intent.preset!r}") from exc
+
+    parsed_fan: FanMode | None = None
+    if intent.fan is not None:
+        try:
+            parsed_fan = FanMode(intent.fan)
+        except ValueError as exc:
+            raise ProtocolError(f"unsupported fan mode: {intent.fan!r}") from exc
+    parsed_vertical: VanePosition | None = None
+    if intent.vertical_vane is not None:
+        try:
+            parsed_vertical = VanePosition(intent.vertical_vane)
+        except ValueError as exc:
+            raise ProtocolError(
+                f"unsupported vertical swing mode: {intent.vertical_vane!r}"
+            ) from exc
+        if parsed_vertical not in _VERTICAL_VANE_BYTES:
+            raise ProtocolError(
+                f"unsupported vertical swing mode: {intent.vertical_vane!r}"
+            )
+    parsed_horizontal: VanePosition | None = None
+    if intent.horizontal_vane is not None:
+        try:
+            parsed_horizontal = VanePosition(intent.horizontal_vane)
+        except ValueError as exc:
+            raise ProtocolError(
+                f"unsupported horizontal swing mode: {intent.horizontal_vane!r}"
+            ) from exc
+        if parsed_horizontal not in _HORIZONTAL_VANE_BYTES:
+            raise ProtocolError(
+                f"unsupported horizontal swing mode: {intent.horizontal_vane!r}"
+            )
+
+    preset_mode = parsed_mode
+    if parsed_preset == PresetMode.BOOST:
+        preset_mode = parsed_mode or confirmed_mode
+        if preset_mode not in (HvacMode.COOL, HvacMode.HEAT):
+            raise ProtocolError(
+                "boost requires confirmed active Cool or Heat mode"
+            )
+    elif parsed_preset == PresetMode.MOIST_COOL:
+        preset_mode = HvacMode.COOL
+
     encoded_temperature = intent.target_temperature
+    if parsed_preset in (PresetMode.BOOST, PresetMode.MOIST_COOL):
+        if encoded_temperature is None:
+            encoded_temperature = confirmed_target_temperature
+        if encoded_temperature is None:
+            raise ProtocolError(
+                "a comfort preset requires a confirmed target temperature"
+            )
     if (
         parsed_mode is not None
         and parsed_mode != HvacMode.FAN_ONLY
@@ -453,34 +1065,557 @@ def encode_command(
         if temperature_raw < 16 or temperature_raw > 30:
             raise ProtocolError("target temperature must be in the range 16..30")
 
-    active_intent = parsed_mode is not None or temperature_raw is not None
+    active_preset = parsed_preset not in (None, PresetMode.NONE)
+    active_power_intent = (
+        parsed_mode is not None
+        or temperature_raw is not None
+        or parsed_fan is not None
+        or active_preset
+    )
+    has_intent = (
+        active_power_intent
+        or parsed_vertical is not None
+        or parsed_horizontal is not None
+        or parsed_preset is not None
+        or intent.nanoe is not None
+        or intent.illumination is not None
+        or intent.aux_heat is not None
+    )
     power = intent.power
-    if power is None:
-        if not active_intent:
-            raise ProtocolError("a command must contain power, mode, or temperature intent")
+    if power is None and active_power_intent:
         power = True
-    if power is False and active_intent:
-        raise ProtocolError("power-off cannot be combined with mode or temperature intent")
+    if power is None and not has_intent:
+        raise ProtocolError(
+            "a command must contain power, mode, temperature, fan, vane, or preset intent"
+        )
+    if power is False and active_power_intent:
+        raise ProtocolError(
+            "power-off cannot be combined with active mode, temperature, fan, or preset intent"
+        )
 
-    # Keep the vendor compound ordering. WARN_SET precedes RUN_STATUS and
-    # RUN_MODE, while mode changes additionally clear standalone nanoe mode.
+    nanoe_only = (
+        intent.nanoe is not None
+        and parsed_mode is None
+        and encoded_temperature is None
+        and parsed_fan is None
+        and parsed_vertical is None
+        and parsed_horizontal is None
+        and parsed_preset is None
+        and power is None
+        and intent.aux_heat is None
+    )
+    ordinary_nanoe_exit = any(
+        (
+            parsed_mode is not None,
+            intent.target_temperature is not None,
+            parsed_fan is not None,
+            parsed_preset is not None,
+        )
+    )
+    effective_mode = parsed_mode or confirmed_mode
+    if parsed_preset == PresetMode.MOIST_COOL:
+        effective_mode = HvacMode.COOL
+    elif (
+        intent.nanoe is not None
+        and not ordinary_nanoe_exit
+        and intent.power is None
+        and (confirmed_alone_nanoe or not confirmed_power)
+    ):
+        effective_mode = HvacMode.FAN_ONLY
+
+    if intent.power is not None:
+        effective_power: bool | None = intent.power
+    elif (
+        parsed_mode is not None
+        or intent.target_temperature is not None
+        or parsed_preset in (PresetMode.SLEEP, PresetMode.MOIST_COOL)
+        or intent.nanoe is True
+    ):
+        effective_power = True
+    else:
+        effective_power = confirmed_power
+
+    return _ResolvedCommand(
+        parsed_mode=parsed_mode,
+        parsed_preset=parsed_preset,
+        parsed_fan=parsed_fan,
+        parsed_vertical=parsed_vertical,
+        parsed_horizontal=parsed_horizontal,
+        preset_mode=preset_mode,
+        encoded_temperature=encoded_temperature,
+        temperature_raw=temperature_raw,
+        active_power_intent=active_power_intent,
+        power=power,
+        nanoe_only=nanoe_only,
+        effective_mode=effective_mode,
+        effective_power=effective_power,
+    )
+
+
+def _encode_resolved_command(
+    intent: CommandIntent,
+    ctx: _ResolvedCommand,
+    *,
+    confirmed_power: bool | None = None,
+    confirmed_mode: HvacMode | None = None,
+    confirmed_target_temperature: int | float | None = None,
+    confirmed_nanoe: bool | None = None,
+    confirmed_alone_nanoe: bool | None = None,
+    confirmed_aux_heat: bool | None = None,
+    beep: bool = False,
+) -> PlannedCommand:
     properties: list[bytes] = []
-    if temperature_raw is not None:
-        properties.append(_tlv(0xB300, bytes((temperature_raw,))))
-    if power is not None:
-        properties.append(_tlv(0x8000, bytes((0x30 if power else 0x31,))))
-    if parsed_mode is not None:
-        properties.append(_tlv(0xB000, bytes((_HVAC_MODE_BYTES[parsed_mode],))))
-        properties.append(_tlv(0xC401, b"\x00"))
+    expected_mode = ctx.parsed_mode
+    expected_temperature = (
+        int(intent.target_temperature)
+        if intent.target_temperature is not None
+        else None
+    )
+    expected_fan = ctx.parsed_fan
+    expected_illumination = intent.illumination
+    expected_nanoe = intent.nanoe
+    expected_alone_nanoe: bool | None = (
+        False if ctx.parsed_mode is not None or ctx.parsed_preset is not None else None
+    )
+    if ctx.parsed_mode == HvacMode.FAN_ONLY and expected_nanoe is None:
+        expected_nanoe = confirmed_nanoe
+    expected_power = intent.power
+    expected_aux_heat = intent.aux_heat
+
+    if ctx.nanoe_only:
+        if confirmed_mode is None or confirmed_power is None:
+            raise ProtocolError("nanoeX requires confirmed air-conditioner state")
+        # C401=01 is also observed on live hardware during active Fan + nanoeX,
+        # and standalone nanoeX round-trip remains unverified (#23). Gate the
+        # standalone RUN_STATUS=0x31 path on confirmed_power=False so turning
+        # nanoeX off in active Fan never powers off the air conditioner.
+        standalone = not confirmed_power
+        if standalone:
+            if not intent.nanoe and not confirmed_alone_nanoe:
+                raise ProtocolError("nanoeX is already inactive while powered off")
+            properties.extend(
+                (
+                    _tlv(0x8000, b"\x30" if intent.nanoe else b"\x31"),
+                    _tlv(0xB000, bytes((_HVAC_MODE_BYTES[HvacMode.FAN_ONLY],))),
+                    _tlv(0xF201, b"\x20\x00"),
+                    _tlv(0xC401, b"\x01"),
+                )
+            )
+            expected_power = bool(intent.nanoe)
+            expected_mode = HvacMode.FAN_ONLY
+            expected_nanoe = True
+            expected_alone_nanoe = True
+        else:
+            properties.extend(
+                (
+                    _tlv(0x8000, b"\x30"),
+                    _tlv(0xB000, bytes((_HVAC_MODE_BYTES[confirmed_mode],))),
+                    _tlv(0xF201, b"\x20\x00" if intent.nanoe else b"\x00\x00"),
+                    _tlv(0xC401, b"\x00"),
+                )
+            )
+            expected_power = True
+            expected_mode = confirmed_mode
+            expected_alone_nanoe = False
+    elif ctx.parsed_preset == PresetMode.BOOST:
+        assert ctx.preset_mode is not None and ctx.temperature_raw is not None
+        properties.extend(
+            (
+                _tlv(0xB000, bytes((_HVAC_MODE_BYTES[ctx.preset_mode],))),
+                _tlv(0xB300, bytes((ctx.temperature_raw,))),
+                _tlv(0x6C01, b"\x01" if ctx.preset_mode == HvacMode.HEAT else b"\x00"),
+                _tlv(0xC401, b"\x00"),
+                _tlv(0x6F01, b"\x01"),
+                _tlv(0x6E01, b"\x00"),
+                _tlv(0x6D01, b"\x00"),
+                _tlv(0x8000, b"\x30"),
+            )
+        )
+        expected_mode = ctx.preset_mode
+        expected_temperature = ctx.temperature_raw
+        expected_power = True
+    elif ctx.parsed_preset == PresetMode.MOIST_COOL:
+        assert ctx.temperature_raw is not None
+        properties.extend(
+            (
+                _tlv(0x8000, b"\x30"),
+                _tlv(0xB000, bytes((_HVAC_MODE_BYTES[HvacMode.COOL],))),
+                _tlv(0x6E01, b"\x01"),
+                _tlv(0x6F01, b"\x00"),
+                _tlv(0x6D01, b"\x00"),
+                _tlv(0xC401, b"\x00"),
+                _tlv(0xB300, bytes((ctx.temperature_raw,))),
+                _tlv(0x6C01, b"\x00"),
+            )
+        )
+        expected_mode = HvacMode.COOL
+        expected_temperature = ctx.temperature_raw
+        expected_power = True
+    elif ctx.parsed_preset == PresetMode.SLEEP:
+        properties.extend(
+            (
+                _tlv(0x6D01, b"\x01"),
+                _tlv(0x6F01, b"\x00"),
+                _tlv(0x6E01, b"\x00"),
+                _tlv(
+                    0xA000,
+                    bytes((_FAN_MODE_BYTES[ctx.parsed_fan or FanMode.QUIET],)),
+                ),
+                _tlv(0x8000, b"\x30"),
+                _tlv(0xC101, b"\x01"),
+            )
+        )
+        if ctx.parsed_mode is not None:
+            properties.append(
+                _tlv(0xB000, bytes((_HVAC_MODE_BYTES[ctx.parsed_mode],)))
+            )
+            if ctx.parsed_mode == HvacMode.HEAT:
+                if confirmed_aux_heat is None:
+                    raise ProtocolError(
+                        "Heat mode requires confirmed Auxiliary Heat state"
+                    )
+                properties.append(
+                    _tlv(0x6C01, b"\x01" if confirmed_aux_heat else b"\x00")
+                )
+            properties.append(_tlv(0xC401, b"\x00"))
+        if ctx.temperature_raw is not None:
+            properties.append(_tlv(0xB300, bytes((ctx.temperature_raw,))))
+        expected_mode = ctx.parsed_mode or confirmed_mode
+        if expected_temperature is None and confirmed_target_temperature is not None:
+            expected_temperature = int(confirmed_target_temperature)
+        expected_fan = ctx.parsed_fan or FanMode.QUIET
+        if expected_illumination is None:
+            expected_illumination = False
+        expected_power = True
+    elif ctx.parsed_preset in (None, PresetMode.NONE):
+        if ctx.parsed_preset == PresetMode.NONE:
+            properties.extend(
+                (
+                    _tlv(0x6F01, b"\x00"),
+                    _tlv(0x6E01, b"\x00"),
+                    _tlv(0x6D01, b"\x00"),
+                )
+            )
+            expected_mode = ctx.parsed_mode or confirmed_mode
+            if expected_temperature is None and confirmed_target_temperature is not None:
+                expected_temperature = int(confirmed_target_temperature)
+        if ctx.temperature_raw is not None:
+            properties.append(_tlv(0xB300, bytes((ctx.temperature_raw,))))
+        if ctx.parsed_fan is not None:
+            properties.append(_tlv(0xA000, bytes((_FAN_MODE_BYTES[ctx.parsed_fan],))))
+        if ctx.parsed_vertical is not None:
+            properties.append(
+                _tlv(0xF401, bytes((_VERTICAL_VANE_BYTES[ctx.parsed_vertical],)))
+            )
+        if ctx.parsed_horizontal is not None:
+            properties.append(
+                _tlv(0x0D01, bytes((_HORIZONTAL_VANE_BYTES[ctx.parsed_horizontal],)))
+            )
+        if ctx.power is not None:
+            properties.append(_tlv(0x8000, bytes((0x30 if ctx.power else 0x31,))))
+        if ctx.parsed_mode is not None:
+            properties.append(
+                _tlv(0xB000, bytes((_HVAC_MODE_BYTES[ctx.parsed_mode],)))
+            )
+            if ctx.parsed_mode == HvacMode.FAN_ONLY:
+                if confirmed_nanoe is None:
+                    raise ProtocolError(
+                        "ordinary Fan requires confirmed nanoeX state"
+                    )
+                properties.append(
+                    _tlv(0xF201, b"\x20\x00" if confirmed_nanoe else b"\x00\x00")
+                )
+            elif ctx.parsed_mode == HvacMode.HEAT:
+                if confirmed_aux_heat is None:
+                    raise ProtocolError(
+                        "Heat mode requires confirmed Auxiliary Heat state"
+                    )
+                properties.append(
+                    _tlv(0x6C01, b"\x01" if confirmed_aux_heat else b"\x00")
+                )
+            properties.append(_tlv(0xC401, b"\x00"))
+
+        if (
+            ctx.power is True
+            and ctx.parsed_mode is None
+            and ctx.parsed_preset is None
+            and confirmed_power is False
+            and confirmed_mode == HvacMode.HEAT
+        ):
+            if confirmed_aux_heat is None:
+                raise ProtocolError(
+                    "power-on in Heat mode requires confirmed Auxiliary Heat state"
+                )
+            _set_tlv(
+                properties,
+                0x6C01,
+                b"\x01" if confirmed_aux_heat else b"\x00",
+            )
+        if intent.aux_heat is not None:
+            expected_mode = ctx.parsed_mode or confirmed_mode
+        if expected_power is None and ctx.active_power_intent:
+            expected_power = True
+        if expected_power is None and (
+            ctx.parsed_preset == PresetMode.NONE
+            or ctx.parsed_vertical is not None
+            or ctx.parsed_horizontal is not None
+            or intent.illumination is not None
+            or intent.aux_heat is not None
+        ):
+            expected_power = confirmed_power
+
+    if ctx.parsed_preset is not None and confirmed_alone_nanoe:
+        property_epcs = [int.from_bytes(prop[:2], "big") for prop in properties]
+        if 0xC401 not in property_epcs:
+            properties.append(_tlv(0xC401, b"\x00"))
+
+    if intent.nanoe is not None and not ctx.nanoe_only:
+        if ctx.power is False:
+            raise ProtocolError("nanoeX cannot be combined with explicit power-off")
+        if confirmed_mode is None:
+            raise ProtocolError("nanoeX requires a confirmed HVAC mode")
+        command_mode = ctx.parsed_mode or ctx.preset_mode or confirmed_mode
+        property_epcs = [int.from_bytes(prop[:2], "big") for prop in properties]
+        if 0x8000 not in property_epcs:
+            properties.append(_tlv(0x8000, b"\x30"))
+        if 0xB000 not in property_epcs:
+            properties.append(
+                _tlv(0xB000, bytes((_HVAC_MODE_BYTES[command_mode],)))
+            )
+        property_epcs = [int.from_bytes(prop[:2], "big") for prop in properties]
+        nanoe_tlv = _tlv(
+            0xF201, b"\x20\x00" if intent.nanoe else b"\x00\x00"
+        )
+        alone_tlv = _tlv(0xC401, b"\x00")
+        if 0xF201 in property_epcs:
+            nanoe_index = property_epcs.index(0xF201)
+            properties[nanoe_index] = nanoe_tlv
+        if 0xC401 in property_epcs:
+            alone_index = property_epcs.index(0xC401)
+            properties[alone_index] = alone_tlv
+            if 0xF201 not in property_epcs:
+                properties.insert(alone_index, nanoe_tlv)
+        else:
+            if 0xF201 not in property_epcs:
+                properties.append(nanoe_tlv)
+            properties.append(alone_tlv)
+        expected_power = True
+        expected_mode = command_mode
+        expected_alone_nanoe = False
+
+    if intent.illumination is not None:
+        _set_tlv(
+            properties, 0xC101, b"\x00" if intent.illumination else b"\x01"
+        )
+    if intent.aux_heat is not None:
+        _set_tlv(properties, 0x6C01, b"\x01" if intent.aux_heat else b"\x00")
+
+    if ctx.parsed_preset not in (None, PresetMode.NONE):
+        if ctx.parsed_fan is not None and ctx.parsed_preset != PresetMode.SLEEP:
+            properties.append(_tlv(0xA000, bytes((_FAN_MODE_BYTES[ctx.parsed_fan],))))
+        if ctx.parsed_vertical is not None:
+            properties.append(
+                _tlv(0xF401, bytes((_VERTICAL_VANE_BYTES[ctx.parsed_vertical],)))
+            )
+        if ctx.parsed_horizontal is not None:
+            properties.append(
+                _tlv(0x0D01, bytes((_HORIZONTAL_VANE_BYTES[ctx.parsed_horizontal],)))
+            )
     if beep:
         properties.append(_tlv(0xD000, bytes((0x41,))))
     if not properties:
-        raise ProtocolError("a command must contain power, mode, or temperature intent")
+        raise ProtocolError(
+            "a command must contain power, climate, or feature intent"
+        )
 
     payload = b"".join(properties)
     if len(payload) > 0xFF:
         raise ProtocolError(f"command payload is too long: {len(payload)} bytes")
-    return bytes((0xA0, len(payload), len(properties))) + payload
+    frame = bytes((0xA0, len(payload), len(properties))) + payload
+
+    resulting_power = expected_power if ctx.parsed_mode is None else True
+    if (
+        resulting_power
+        and expected_mode == HvacMode.FAN_ONLY
+        and expected_nanoe
+    ):
+        expected_power = True
+        expected_alone_nanoe = True
+    resulting_mode = (
+        HvacMode.COOL
+        if ctx.parsed_preset == PresetMode.MOIST_COOL
+        else (ctx.parsed_mode or confirmed_mode)
+    )
+    if (
+        expected_aux_heat is None
+        and resulting_mode == HvacMode.HEAT
+        and ctx.parsed_preset not in (PresetMode.BOOST, PresetMode.MOIST_COOL)
+    ):
+        expected_aux_heat = confirmed_aux_heat
+
+    readback_epcs: set[int] = set()
+    if intent.aux_heat is not None or ctx.parsed_preset in (
+        PresetMode.BOOST,
+        PresetMode.MOIST_COOL,
+    ):
+        readback_epcs.add(0x6C01)
+    if intent.illumination is not None or ctx.parsed_preset == PresetMode.SLEEP:
+        readback_epcs.add(0xC101)
+
+    return PlannedCommand(
+        frame=frame,
+        expected=CommandIntent(
+            power=expected_power,
+            mode=expected_mode,
+            target_temperature=expected_temperature,
+            fan=expected_fan,
+            vertical_vane=intent.vertical_vane,
+            horizontal_vane=intent.horizontal_vane,
+            preset=intent.preset,
+            nanoe=expected_nanoe,
+            alone_nanoe=expected_alone_nanoe,
+            illumination=expected_illumination,
+            aux_heat=expected_aux_heat,
+        ),
+        readback_epcs=frozenset(readback_epcs),
+    )
+
+
+def encode_command(
+    intent: CommandIntent,
+    *,
+    confirmed_power: bool | None = None,
+    confirmed_mode: HvacMode | None = None,
+    confirmed_target_temperature: int | float | None = None,
+    confirmed_nanoe: bool | None = None,
+    confirmed_alone_nanoe: bool | None = None,
+    confirmed_aux_heat: bool | None = None,
+    beep: bool = False,
+) -> bytes:
+    """Encode one cohesive intent as a complete ``0xA0`` command frame.
+
+    Mode, temperature, or fan intent implicitly includes power-on, matching the
+    verified compound command pattern. Vane intent preserves power unless another
+    field explicitly changes it. This function is pure wire encoding; no I/O is done.
+    """
+
+    ctx = _resolve_command(
+        intent,
+        confirmed_power=confirmed_power,
+        confirmed_mode=confirmed_mode,
+        confirmed_target_temperature=confirmed_target_temperature,
+        confirmed_alone_nanoe=confirmed_alone_nanoe,
+    )
+    return _encode_resolved_command(
+        intent,
+        ctx,
+        confirmed_power=confirmed_power,
+        confirmed_mode=confirmed_mode,
+        confirmed_target_temperature=confirmed_target_temperature,
+        confirmed_nanoe=confirmed_nanoe,
+        confirmed_alone_nanoe=confirmed_alone_nanoe,
+        confirmed_aux_heat=confirmed_aux_heat,
+        beep=beep,
+    ).frame
+
+
+def plan_command(
+    intent: CommandIntent,
+    *,
+    confirmed_state: ConfirmedState,
+    capabilities: Capabilities,
+    beep: bool = False,
+) -> PlannedCommand:
+    """Validate intent against capabilities and confirmed state, returning frame + expected readback."""
+
+    if intent.nanoe is not None and not capabilities.supports_nanoe:
+        raise ProtocolError("nanoeX is not supported")
+    if intent.illumination is not None and not capabilities.supports_illumination:
+        raise ProtocolError("panel illumination is not supported")
+    if intent.aux_heat is not None and not capabilities.supports_aux_heat:
+        raise ProtocolError("Auxiliary Heat is not supported")
+    if intent.fan is not None and intent.fan not in capabilities.fan_modes:
+        raise ProtocolError(f"unsupported fan mode: {intent.fan!r}")
+    if (
+        intent.vertical_vane is not None
+        and intent.vertical_vane not in capabilities.vertical_vane_modes
+    ):
+        raise ProtocolError(
+            f"unsupported vertical swing mode: {intent.vertical_vane!r}"
+        )
+    if (
+        intent.horizontal_vane is not None
+        and intent.horizontal_vane not in capabilities.horizontal_vane_modes
+    ):
+        raise ProtocolError(
+            f"unsupported horizontal swing mode: {intent.horizontal_vane!r}"
+        )
+
+    ctx = _resolve_command(
+        intent,
+        confirmed_power=confirmed_state.power,
+        confirmed_mode=confirmed_state.mode,
+        confirmed_target_temperature=confirmed_state.target_temperature,
+        confirmed_alone_nanoe=confirmed_state.alone_nanoe,
+    )
+    effective_mode = ctx.effective_mode
+    effective_power = ctx.effective_power
+    assert effective_mode is not None and effective_power is not None
+
+    if intent.fan is not None and not effective_power:
+        raise ProtocolError(
+            "fan changes while the air conditioner is confirmed off are not supported"
+        )
+    if intent.aux_heat is not None and (
+        not effective_power or effective_mode != HvacMode.HEAT
+    ):
+        raise ProtocolError(
+            "Auxiliary Heat requires confirmed Heat mode with power on"
+        )
+    if intent.preset == PresetMode.BOOST and (
+        not effective_power
+        or effective_mode not in (HvacMode.COOL, HvacMode.HEAT)
+    ):
+        raise ProtocolError(
+            "boost requires the air conditioner to be confirmed active "
+            "in Cool or Heat mode"
+        )
+    if intent.preset is not None and intent.preset not in (
+        capabilities.preset_modes_for_mode(effective_mode)
+    ):
+        raise ProtocolError(f"unsupported preset mode: {intent.preset.value!r}")
+    if intent.preset == PresetMode.SLEEP and effective_mode == HvacMode.FAN_ONLY:
+        raise ProtocolError("sleep is not supported in fan-only operation")
+    if intent.target_temperature is not None and effective_mode == HvacMode.FAN_ONLY:
+        raise ProtocolError("target temperature is not available in fan-only mode")
+
+    return _encode_resolved_command(
+        intent,
+        ctx,
+        confirmed_power=confirmed_state.power,
+        confirmed_mode=confirmed_state.mode,
+        confirmed_target_temperature=confirmed_state.target_temperature,
+        confirmed_nanoe=confirmed_state.nanoe,
+        confirmed_alone_nanoe=confirmed_state.alone_nanoe,
+        confirmed_aux_heat=confirmed_state.aux_heat,
+        beep=beep,
+    )
+
+
+def parse_dev_id(dev_id: str) -> Identity:
+    """Parse a canonical PAPAGZ DevID into an Identity."""
+
+    match = _DEVID_PATTERN.fullmatch(dev_id)
+    if match is None:
+        raise MalformedFrameError(f"B1 DevID has an unsupported format: {dev_id!r}")
+    raw_mac = match.group("mac")
+    mac = ":".join(raw_mac[index : index + 2] for index in range(0, 12, 2))
+    return Identity(
+        dev_id=dev_id,
+        mac=mac,
+        category=match.group("category"),
+        model=match.group("model"),
+    )
 
 
 def decode_identity(frame: bytes | bytearray | memoryview) -> Identity:
@@ -500,15 +1635,4 @@ def decode_identity(frame: bytes | bytearray | memoryview) -> Identity:
         raise MalformedFrameError("B1 payload is not valid JSON") from exc
     if not isinstance(document, dict) or not isinstance(document.get("DevID"), str):
         raise MalformedFrameError("B1 payload must contain a string DevID")
-    dev_id = document["DevID"]
-    match = _DEVID_PATTERN.fullmatch(dev_id)
-    if match is None:
-        raise MalformedFrameError(f"B1 DevID has an unsupported format: {dev_id!r}")
-    raw_mac = match.group("mac")
-    mac = ":".join(raw_mac[index : index + 2] for index in range(0, 12, 2))
-    return Identity(
-        dev_id=dev_id,
-        mac=mac,
-        category=match.group("category"),
-        model=match.group("model"),
-    )
+    return parse_dev_id(document["DevID"])

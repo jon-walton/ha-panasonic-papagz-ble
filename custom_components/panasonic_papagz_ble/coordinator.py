@@ -3,20 +3,36 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import replace
+from collections import OrderedDict
+from dataclasses import dataclass, replace
 from datetime import timedelta
+from enum import StrEnum
 import logging
 from typing import Any, Callable
 
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .client import AirConditionerSnapshot, PapagzClient, PapagzClientError
+from .client import (
+    AirConditionerSnapshot,
+    IdentityMismatchError,
+    PapagzClient,
+    PapagzClientError,
+    UnconfirmedWriteError,
+    UnsupportedTemperatureStepError,
+    validate_route,
+)
 from .config_entry import snapshot_entry_data
 from .const import DEFAULT_BEEP_ON_COMMAND, DOMAIN
 from .discovery import async_discover_papagz
-from .protocol import CommandIntent, HvacMode, Identity, ProtocolError, encode_command
+from .protocol import (
+    CommandIntent,
+    Identity,
+    ProtocolError,
+    plan_command,
+)
 
 _LOGGER = logging.getLogger(__name__)
+MAX_SEEN_PROTOCOL_VALUES = 256
 
 
 class CommandValidationError(ValueError):
@@ -25,6 +41,61 @@ class CommandValidationError(ValueError):
 
 class RescanError(RuntimeError):
     """A recovery rescan did not establish a safe replacement route."""
+
+
+class CommandConfirmationStatus(StrEnum):
+    """Stable outcomes for an attempted command confirmation."""
+
+    CONFIRMED = "confirmed"
+    CONFIRMED_BY_LATER_POLL = "confirmed_by_later_poll"
+    REJECTED = "rejected"
+    UNCONFIRMED = "unconfirmed"
+    FAILED = "failed"
+
+
+def _intent_details(intent: CommandIntent) -> dict[str, Any]:
+    details: dict[str, Any] = {}
+    if intent.power is not None:
+        details["power"] = intent.power
+    if intent.mode is not None:
+        details["mode"] = str(intent.mode)
+    if intent.target_temperature is not None:
+        details["target_temperature"] = intent.target_temperature
+    if intent.fan is not None:
+        details["fan"] = str(intent.fan)
+    if intent.vertical_vane is not None:
+        details["vertical_vane"] = str(intent.vertical_vane)
+    if intent.horizontal_vane is not None:
+        details["horizontal_vane"] = str(intent.horizontal_vane)
+    if intent.preset is not None:
+        details["preset"] = str(intent.preset)
+    if intent.nanoe is not None:
+        details["nanoe"] = intent.nanoe
+    if intent.alone_nanoe is not None:
+        details["alone_nanoe"] = intent.alone_nanoe
+    if intent.illumination is not None:
+        details["illumination"] = intent.illumination
+    if intent.aux_heat is not None:
+        details["aux_heat"] = intent.aux_heat
+    return details
+
+
+@dataclass(frozen=True)
+class CommandConfirmation:
+    """Immutable typed result of the latest command transaction."""
+
+    status: CommandConfirmationStatus
+    write_attempted: bool
+    expected: CommandIntent
+
+    def as_diagnostics(self) -> dict[str, Any]:
+        """Return a detached JSON-safe representation."""
+
+        return {
+            "status": str(self.status),
+            "write_attempted": self.write_attempted,
+            "expected": _intent_details(self.expected),
+        }
 
 
 class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
@@ -38,10 +109,14 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
         client: PapagzClient | None = None,
         command_coalesce_delay: float = 0.25,
         beep_on_command: bool | Callable[[], bool] = DEFAULT_BEEP_ON_COMMAND,
+        protocol_diagnostics_enabled: bool | Callable[[], bool] = False,
         expected_identity: Identity | None = None,
         config_entry: Any | None = None,
         discovery_factory: Callable[[], Any] | None = None,
         client_factory: Callable[..., PapagzClient] | None = None,
+        session_linger_seconds: float = 0.0,
+        disconnect_cooldown: float = 0.0,
+        command_setup_attempts: int = 2,
     ) -> None:
         super().__init__(
             hass,
@@ -53,13 +128,26 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
         self._hass = hass
         self._config_entry = config_entry
         self._client_factory = client_factory or PapagzClient
+        self._session_linger_seconds = session_linger_seconds
+        self._disconnect_cooldown = disconnect_cooldown
+        self._command_setup_attempts = command_setup_attempts
         self._discovery_factory = discovery_factory or (
             lambda: async_discover_papagz(hass)
         )
-        self.client = client or self._client_factory(address=address, hass=hass)
+        self.client = client or self._client_factory(
+            address=address,
+            hass=hass,
+            expected_identity=expected_identity,
+            session_linger_seconds=session_linger_seconds,
+            disconnect_cooldown=disconnect_cooldown,
+            command_setup_attempts=command_setup_attempts,
+        )
         self._rescan_task: asyncio.Task[None] | None = None
         self._command_coalesce_delay = command_coalesce_delay
         self._beep_on_command = beep_on_command
+        self._protocol_diagnostics_enabled = protocol_diagnostics_enabled
+        self._seen_protocol_values: OrderedDict[tuple[int, bytes], None] = OrderedDict()
+        self._last_command_confirmation: CommandConfirmation | None = None
         self.identity = expected_identity
         self._expected_identity = expected_identity
         self._pending_intent = CommandIntent()
@@ -71,12 +159,77 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
         self._pending_confirmation: CommandIntent | None = None
         self._latest_confirmed_snapshot: AirConditionerSnapshot | None = None
         self.initial_refresh_task: asyncio.Task[None] | None = None
+        self._deferred_entity_unsubscribers: list[Callable[[], None]] = []
 
     @property
     def available(self) -> bool:
         """Stay available through two transient failures, then recover on a read."""
 
         return self.data is not None and self._consecutive_transaction_failures < 3
+
+    @property
+    def latest_confirmed_snapshot(self) -> AirConditionerSnapshot | None:
+        """Return the latest successful identity/capability/state snapshot."""
+
+        return self._latest_confirmed_snapshot
+
+    @property
+    def last_command_confirmation(self) -> CommandConfirmation | None:
+        """Return the immutable latest command-confirmation result."""
+
+        return self._last_command_confirmation
+
+    def _is_protocol_diagnostics_enabled(self) -> bool:
+        value = self._protocol_diagnostics_enabled
+        return bool(value() if callable(value) else value)
+
+    def _record_command_confirmation(
+        self,
+        status: CommandConfirmationStatus,
+        intent: CommandIntent,
+        *,
+        write_attempted: bool,
+    ) -> None:
+        self._last_command_confirmation = CommandConfirmation(
+            status=status,
+            write_attempted=write_attempted,
+            expected=intent,
+        )
+
+    def _log_novel_protocol_values(self, snapshot: AirConditionerSnapshot) -> None:
+        if not self._is_protocol_diagnostics_enabled():
+            return
+        entry_id = getattr(self._config_entry, "entry_id", None) or "unconfigured"
+        for epc, value in snapshot.state.properties.items():
+            observation = (epc, value)
+            if observation in self._seen_protocol_values:
+                self._seen_protocol_values.move_to_end(observation)
+                continue
+            self._seen_protocol_values[observation] = None
+            while len(self._seen_protocol_values) > MAX_SEEN_PROTOCOL_VALUES:
+                self._seen_protocol_values.popitem(last=False)
+            _LOGGER.debug(
+                "PAPAGZ protocol diagnostics for entry %s observed novel EPC 0x%04X=%s",
+                entry_id,
+                epc,
+                value.hex().upper(),
+            )
+
+    def _record_permanent_transaction_failure(self) -> None:
+        """Make deterministic route/protocol failures immediately unavailable."""
+
+        was_available = self.available
+        self._consecutive_transaction_failures = max(
+            3, self._consecutive_transaction_failures
+        )
+        if was_available:
+            _LOGGER.warning(
+                "PAPAGZ %s is unavailable after a deterministic route or capability failure",
+                self.address,
+            )
+            update_listeners = getattr(self, "async_update_listeners", None)
+            if callable(update_listeners):
+                update_listeners()
 
     def _record_transaction_failure(self) -> None:
         self._consecutive_transaction_failures += 1
@@ -99,20 +252,30 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
 
     def _record_transaction_success(
         self, snapshot: AirConditionerSnapshot
-    ) -> None:
+    ) -> AirConditionerSnapshot:
         previous_failures = self._consecutive_transaction_failures
         self._consecutive_transaction_failures = 0
+        previous_snapshot = self._latest_confirmed_snapshot or self.data
+        previous_state = previous_snapshot.state if previous_snapshot else None
+        snapshot = replace(
+            snapshot,
+            state=snapshot.state.with_retained_optional_state(previous_state),
+        )
         self._latest_confirmed_snapshot = snapshot
         self.identity = snapshot.identity
+        self._log_novel_protocol_values(snapshot)
         self._set_poll_interval_from_state(snapshot.state)
-        if (
-            self._pending_confirmation is not None
-            and self._pending_confirmation.matches(snapshot.state)
-        ):
-            _LOGGER.info(
-                "PAPAGZ %s reconciled an unconfirmed command from a later matching poll",
-                self.address,
-            )
+        if self._pending_confirmation is not None:
+            if self._pending_confirmation.matches(snapshot.state):
+                self._record_command_confirmation(
+                    CommandConfirmationStatus.CONFIRMED_BY_LATER_POLL,
+                    self._pending_confirmation,
+                    write_attempted=True,
+                )
+                _LOGGER.info(
+                    "PAPAGZ %s reconciled an unconfirmed command from a later matching poll",
+                    self.address,
+                )
             self._pending_confirmation = None
         if previous_failures:
             _LOGGER.info(
@@ -120,6 +283,7 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
                 self.address,
                 previous_failures,
             )
+        return snapshot
 
     async def async_write_command(self, intent: CommandIntent) -> None:
         """Merge this intent for 250 ms, then wait for one confirmed transaction."""
@@ -127,11 +291,7 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
         loop = asyncio.get_running_loop()
         waiter: asyncio.Future[None] = loop.create_future()
         async with self._command_patch_lock:
-            self._pending_intent = self._pending_intent.merged(
-                power=intent.power,
-                mode=intent.mode,
-                target_temperature=intent.target_temperature,
-            )
+            self._pending_intent = self._pending_intent.merged(intent)
             self._pending_command_waiters.append(waiter)
             if self._command_flush_task is None:
                 self._command_flush_task = asyncio.create_task(
@@ -164,20 +324,11 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
                         raise CommandValidationError(
                             "confirmed state is not available yet"
                         )
-                    if (
-                        patch.target_temperature is not None
-                        and (patch.mode or confirmed_snapshot.state.mode)
-                        == HvacMode.FAN_ONLY
-                    ):
-                        raise CommandValidationError(
-                            "target temperature is not available in fan-only mode"
-                        )
                     try:
-                        frame = encode_command(
+                        planned = plan_command(
                             patch,
-                            confirmed_target_temperature=(
-                                confirmed_snapshot.state.target_temperature
-                            ),
+                            confirmed_state=confirmed_snapshot.state,
+                            capabilities=confirmed_snapshot.capabilities,
                             beep=(
                                 self._beep_on_command()
                                 if callable(self._beep_on_command)
@@ -185,33 +336,52 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
                             ),
                         )
                     except ProtocolError as exc:
+                        self._record_command_confirmation(
+                            CommandConfirmationStatus.REJECTED,
+                            patch,
+                            write_attempted=False,
+                        )
                         raise CommandValidationError(str(exc)) from exc
-                    expected_temperature = (
-                        int(patch.target_temperature)
-                        if patch.target_temperature is not None
-                        else None
-                    )
+                    frame = planned.frame
+                    expected_intent = planned.expected
                     try:
                         state = await self.client.async_write_command(
                             frame,
-                            expected=CommandIntent(
-                                power=patch.power,
-                                mode=patch.mode,
-                                target_temperature=expected_temperature,
-                            ),
+                            expected=expected_intent,
+                            expected_identity=self._expected_identity,
+                            readback_epcs=planned.readback_epcs,
                         )
                     except Exception as exc:
-                        self._record_transaction_failure()
-                        if isinstance(exc, PapagzClientError) and exc.write_attempted:
-                            self._pending_confirmation = CommandIntent(
-                                power=patch.power,
-                                mode=patch.mode,
-                                target_temperature=patch.target_temperature,
-                            )
+                        write_attempted = bool(
+                            isinstance(exc, PapagzClientError) and exc.write_attempted
+                        )
+                        if isinstance(
+                            exc,
+                            (IdentityMismatchError, UnsupportedTemperatureStepError),
+                        ):
+                            self._record_permanent_transaction_failure()
+                        elif not isinstance(exc, UnconfirmedWriteError):
+                            self._record_transaction_failure()
+                        self._record_command_confirmation(
+                            (
+                                CommandConfirmationStatus.UNCONFIRMED
+                                if write_attempted
+                                else CommandConfirmationStatus.FAILED
+                            ),
+                            patch,
+                            write_attempted=write_attempted,
+                        )
+                        if write_attempted:
+                            self._pending_confirmation = expected_intent
                         raise
                     snapshot = replace(confirmed_snapshot, state=state)
                     self._pending_confirmation = None
-                    self._record_transaction_success(snapshot)
+                    self._record_command_confirmation(
+                        CommandConfirmationStatus.CONFIRMED,
+                        patch,
+                        write_attempted=True,
+                    )
+                    snapshot = self._record_transaction_success(snapshot)
                     self.async_set_updated_data(snapshot)
             except Exception as exc:
                 for waiter in waiters:
@@ -226,12 +396,65 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
             async with self._command_patch_lock:
                 if not waiters:
                     waiters = self._pending_command_waiters
+                self._pending_intent = CommandIntent()
                 self._pending_command_waiters = []
                 self._command_flush_task = None
             for waiter in waiters:
                 if not waiter.done():
                     waiter.cancel()
             raise
+
+    async def async_shutdown(self) -> None:
+        """Stop refresh timers, background tasks, and pending coalesced intents."""
+
+        super_shutdown = getattr(super(), "async_shutdown", None)
+        if callable(super_shutdown):
+            await super_shutdown()
+
+        tasks_to_cancel: list[asyncio.Task[Any]] = []
+        for task in (
+            self.initial_refresh_task,
+            self._command_flush_task,
+            self._rescan_task,
+        ):
+            if task is not None and not task.done():
+                task.cancel()
+                tasks_to_cancel.append(task)
+
+        for task in tasks_to_cancel:
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+        async with self._command_patch_lock:
+            waiters = self._pending_command_waiters
+            self._pending_intent = CommandIntent()
+            self._pending_command_waiters = []
+            self._command_flush_task = None
+        for waiter in waiters:
+            if not waiter.done():
+                waiter.cancel()
+        self._rescan_task = None
+        for remove_listener in list(self._deferred_entity_unsubscribers):
+            remove_listener()
+        self._deferred_entity_unsubscribers.clear()
+        close_client = getattr(self.client, "async_close", None)
+        if callable(close_client):
+            await close_client()
+
+    def register_deferred_listener(
+        self, remove_listener: Callable[[], None]
+    ) -> Callable[[], None]:
+        """Track a deferred-entity listener so shutdown can unregister it."""
+
+        def remove() -> None:
+            if remove in self._deferred_entity_unsubscribers:
+                self._deferred_entity_unsubscribers.remove(remove)
+            remove_listener()
+
+        self._deferred_entity_unsubscribers.append(remove)
+        return remove
 
     async def async_rescan(self) -> None:
         """Coalesce manual reconnect requests onto one read-only rescan."""
@@ -270,10 +493,19 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
                     candidate_client = self._client_factory(
                         address=address,
                         hass=self._hass,
-                        ble_device=device,
+                        expected_identity=expected,
+                        session_linger_seconds=self._session_linger_seconds,
+                        disconnect_cooldown=self._disconnect_cooldown,
+                        command_setup_attempts=self._command_setup_attempts,
                     )
                     try:
-                        snapshot = await candidate_client.async_read_snapshot()
+                        snapshot = await candidate_client.async_read_snapshot(
+                            ble_device=device
+                        )
+                    except IdentityMismatchError as exc:
+                        saw_mismatch = True
+                        candidate_errors.append(f"{address}: {exc}")
+                        continue
                     except Exception as exc:
                         candidate_errors.append(f"{address}: {exc}")
                         continue
@@ -295,9 +527,13 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
                         self._config_entry,
                         data=data,
                     )
+                    old_client = self.client
                     self.address = address
                     self.client = candidate_client
-                    self._record_transaction_success(snapshot)
+                    close_old = getattr(old_client, "async_close", None)
+                    if callable(close_old):
+                        await close_old()
+                    snapshot = self._record_transaction_success(snapshot)
                     self.async_set_updated_data(snapshot)
                     _LOGGER.info(
                         "PAPAGZ %s recovered at newly discovered BLE route %s",
@@ -333,19 +569,15 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
         try:
             async with self._transaction_lock:
                 snapshot = await self.client.async_read_snapshot()
-                if snapshot.capabilities.temperature_step != 1.0:
-                    raise UpdateFailed(
-                        "this air conditioner uses an unsupported fractional temperature step"
-                    )
-                if (
-                    self._expected_identity is not None
-                    and snapshot.identity.dev_id != self._expected_identity.dev_id
-                ):
-                    raise UpdateFailed(
-                        "the BLE address resolved to a different PAPAGZ DevID; "
-                        "leaving the entry unavailable"
-                    )
-                self._record_transaction_success(snapshot)
+                validate_route(
+                    identity=snapshot.identity,
+                    capabilities=snapshot.capabilities,
+                    expected_identity=self._expected_identity,
+                )
+                snapshot = self._record_transaction_success(snapshot)
+        except (IdentityMismatchError, UnsupportedTemperatureStepError) as exc:
+            self._record_permanent_transaction_failure()
+            raise UpdateFailed(str(exc)) from None
         except (OSError, TimeoutError, ProtocolError, PapagzClientError) as exc:
             self._record_transaction_failure()
             raise UpdateFailed(str(exc)) from exc

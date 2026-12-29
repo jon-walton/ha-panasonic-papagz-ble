@@ -180,7 +180,8 @@ A0 15 05 B000 01 45 F201 02 2000 C401 01 01 8000 01 31 D000 01 41
 | --- | --- | --- | --- | --- |
 | Standalone nanoeX active | `30` ON | `45` Fan | `2000` ON | `01` |
 | Standalone nanoeX power-toggled off | `31` OFF | `45` Fan | `2000` ON | `01` |
-| Normal nanoeX attached to an HVAC mode | `30` ON | current HVAC mode | `2000` or `0000` | `00` |
+| Normal nanoeX attached to a temperature-capable HVAC mode | `30` ON | current HVAC mode | `2000` or `0000` | `00` |
+| Normal nanoeX attached to active Fan | `30` ON | `45` Fan | `2000` | `01` |
 
 The mini-app's own UI parsing confirms that `F201=2000` is not sufficient to display nanoeX as operating while off. `more.js:2`, `dataInit`, shows the nanoeX item off when `RUN_STATUS` is OFF even if `NANOE` or `ALONE_NANOE` is set. `deviceIndex.js:2`, `naone`, separately exposes `aloneNanoe` when `ALONE_NANOE=1` and retains the nanoe marker.
 
@@ -196,9 +197,11 @@ active standalone nanoeX =
 
 `F201=2000, C401=01` after `RUN_STATUS=31` is best understood as a latched standalone configuration for the next on command, not an actively running purifier. This explains why the vendor can “turn off” with `F201` still ON.
 
-**Observed capture:** the two units reported `RUN_STATUS=30`, Heat mode, `F201=2000`, and `C401=00`: normal nanoeX enabled during HVAC operation. No standalone capture is present. See [`docs/panasonic-ble-ha-spec.md:373-379`](../panasonic-ble-ha-spec.md#fixture-3-a1-status-frame-unit-1-b812dafa44cc).
+**Observed capture:** the two units reported `RUN_STATUS=30`, Heat mode, `F201=2000`, and `C401=00`: normal nanoeX enabled during HVAC operation. See [`docs/panasonic-ble-ha-spec.md:373-379`](../panasonic-ble-ha-spec.md#fixture-3-a1-status-frame-unit-1-b812dafa44cc).
 
-**Needs hardware verification:** confirm the exact post-on and post-off `A1` tuples, fan airflow and panel behavior, and whether the unit preserves `RUN_MODE=45`, `F201=2000`, and `C401=01` exactly after a disconnect/reconnect. Also confirm whether a normal power-off command (without rewriting nanoe fields) differs from the app's dedicated standalone-off command.
+**Production-observed decoded tuples:** Heat + nanoeX ON → Fan used one command and confirmed `RUN_STATUS=30`, `RUN_MODE=45`, `F201=2000`, `C401=01`; nanoeX OFF from that active Fan state confirmed `RUN_STATUS=30`, `RUN_MODE=45`, `F201=0000`, `C401=00`; standalone OFF confirmed `RUN_STATUS=31`, `RUN_MODE=45`, `F201=2000`, `C401=01`. The complete raw post-write `A1` bytes were not retained. Those tuples were reconstructed in complete regression fixtures; exact outgoing frames are asserted through fake GATT.
+
+**Still needs hardware verification:** physical airflow and panel behavior, persistence across disconnect/reconnect, and whether a normal power-off command (without rewriting nanoe fields) differs from the app's dedicated standalone-off command.
 
 ### 2.3 Home Assistant model
 
@@ -237,7 +240,7 @@ The direct ASCII capability is observed in `0xB008`; its binary decoding is docu
 | Second Sleep UI entry | `X2[3]=1` | `more.js` exposes both index 7 and 8, but both branches write/read the same `6D01` EPC | **Needs-info candidate.** Determine the intended user-visible distinction or whether it is a legacy alias. No separate protocol state exists in the extracted source. |
 | Internal Self-Clean (`1201`) | `X2[4]=0` selects Self-Clean semantics; `X2[5]=1`; capture `000000` | Property-only start/stop and exclusive special page | **Known command/UI; active behavior unknown.** See §1. |
 | Away Dehumidification (`C001`) | `X2[7]=0`; capture nevertheless contains `00` | Separate Dry operation when advertised | **Unsupported for this capability.** Do not expose merely because `A1` contains a zero-valued EPC. |
-| Panel illumination (`C101`) | `X3[2]=1`; capture `00` | Direct `01` / `00` | **Known and low-risk switch candidate.** Verify optional beep/readback only; no mode coupling is present in the ordinary toggle source. |
+| Panel illumination (`C101`) | `X3[2]=1`; capture `00` | Inverse: public ON/lit = raw `00`; public OFF/dim = raw `01` | **Known and low-risk switch candidate.** Physical panel observation established the inverse polarity; public semantics are inverted only at the protocol boundary while raw `C101` remains lossless. |
 | Sterilization (`6B01`) | `X3[4]=1`; capture `00` | Direct start `01`; special-page source is incomplete | **Needs-info candidate.** See §1. |
 | Auxiliary Heat (`6C01`) | `X3[5]=1`; capture `01` in Heat | Mini-app rejects control unless `RUN_MODE=HEAT` | **Known gating and observed active state.** Good switch, disabled outside Heat. |
 | Timers | `X3[6:8] = "10"`; capture `C801=C901=000168` | `C601` daily on time, `C701` daily off time, `C801` relative on timer, `C901` relative off timer, `C501` current clock; values use enable byte + hex minutes | **Known source semantics; useful but complex.** Candidate for a later ticket, with live A1 round-trip on one schedule type. `timing/timing.js:2` and `timingSetUp/timingSetUp.js:2` show the encodings. |

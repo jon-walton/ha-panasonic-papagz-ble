@@ -89,6 +89,7 @@ Its core observed decoding is:
 | `A000` | `41` | automatic fan |
 | `F401` | `41` | vertical position 1 |
 | `0D01` | `43` | horizontal center |
+| `C101` | `00` / `01` | panel lit (public ON) / panel dim (public OFF) |
 | `8800` | `42` | no active fault |
 | `8400` | `2a00000b010000000000` | error code `0000`, run-forbidden `0` |
 
@@ -98,7 +99,7 @@ A second observed complete frame differs only at `B300` (`14`, 20 °C) and `F401
 a177158000013084000a2a00000b01000000000088000142a0000141b0000143b30001140d0101431201030000006b0101006c0101016d0101006e0101006f0101007f011443532d3234000053e42e0000000a000000000000c0010100c1010100c4010100c80103000168c90103000168f201022000f4010142
 ```
 
-Unknown EPCs are retained as raw bytes while known state continues to decode. Declared frame length, property count, value length, and required core values are validated. Invalid framing raises `MalformedFrameError` with a deterministic message.
+Unknown EPCs are retained as raw bytes while known state continues to decode. Declared frame length, property count, value length, and required core values are validated. At the fake-GATT/client transaction boundary, a structurally valid but incomplete `A1` fragment is ignored while the transaction waits for a complete state; malformed framing or invalid required values still fails deterministically. Direct decoding reports incomplete fragments as `IncompleteStateError` and malformed input as `MalformedFrameError`.
 
 ## `0xA0` command encoding
 
@@ -112,12 +113,26 @@ A0 | TLV payload length | property count | TLV...
 | --- | --- |
 | Power on, buzzer | `a0080280000130d0000141` |
 | Power off, buzzer | `a0080280000131d0000141` |
-| Heat 21 °C, power on, buzzer | `a01405b300011580000130b0000143c4010100d0000141` |
-| Heat 21 °C, power on, no buzzer | `a01004b300011580000130b0000143c4010100` |
+| Heat 21 °C, Auxiliary Heat confirmed off, buzzer | `a01806b300011580000130b00001436c010100c4010100d0000141` |
+| Heat 21 °C, Auxiliary Heat confirmed on, buzzer | `a01806b300011580000130b00001436c010101c4010100d0000141` |
+| Heat 21 °C, Auxiliary Heat confirmed off, no buzzer | `a01405b300011580000130b00001436c010100c4010100` |
+| Heat 21 °C, Auxiliary Heat confirmed on, no buzzer | `a01405b300011580000130b00001436c010101c4010100` |
+| Power on into confirmed Heat, Auxiliary Heat off, buzzer | `a00c03800001306c010100d0000141` |
+| Power on into confirmed Heat, Auxiliary Heat on, buzzer | `a00c03800001306c010101d0000141` |
 | Cool mode-only from confirmed 19 °C, power on, no buzzer | `a01004b300011380000130b0000142c4010100` |
+| Fan mode, power on, nanoeX confirmed off, buzzer | `a0150580000130b0000145f201020000c4010100d0000141` |
+| Fan mode, power on, nanoeX confirmed on, buzzer | `a0150580000130b0000145f201022000c4010100d0000141` |
+| Fan mode, power on, nanoeX confirmed off, no buzzer | `a0110480000130b0000145f201020000c4010100` |
+| Fan mode, power on, nanoeX confirmed on, no buzzer | `a0110480000130b0000145f201022000c4010100` |
 | Temperature-only 21 °C, power on, buzzer | `a00c03b300011580000130d0000141` |
 
-Mode and temperature encode as a compound frame. A mode-only command for a temperature-capable mode includes the confirmed `WARN_SET`, `RUN_STATUS = ON`, the requested `RUN_MODE`, and `ALONE_NANOE = 00`. Fan-only omits `WARN_SET` but still includes `RUN_STATUS`, `RUN_MODE`, and `ALONE_NANOE`. The optional buzzer suffix is appended last. Temperature commands in the initial protocol layer accept whole degrees 16 through 30; discovery rejects units that declare a fractional step because fractional writes are not enabled in the first release.
+Mode and temperature encode as a compound frame. A mode-only command for a temperature-capable mode includes the confirmed `WARN_SET`, `RUN_STATUS = ON`, the requested `RUN_MODE`, and `ALONE_NANOE = 00`. Entering Heat additionally carries `AUXILIARY_HEAT = 00` or `01` from the prior confirmed latch because omission can turn it on; the same explicit carry-forward is required when powering on into the previously confirmed Heat mode. Ordinary Fan omits `WARN_SET`. The optional buzzer suffix is appended last. Temperature commands in the initial protocol layer accept whole degrees 16 through 30; discovery rejects units that declare a fractional step because fractional writes are not enabled in the first release.
+
+**Hardware-observed nanoeX state model in Fan:** `C401 = 01` cannot by itself identify a standalone power-off transition. A Heat + nanoeX ON to Fan + nanoeX ON command is one exact frame: `8000=30,B000=45,F201=2000,C401=00,D000=41`. The production-observed decoded `A1` tuple was `power=ON`, `mode=Fan`, `NANOE=ON`, and `C401=01`; that marker is valid for active Fan + nanoeX ON and must not be interpreted as powered-off standalone state.
+
+From confirmed active Fan with that tuple, nanoeX OFF uses the ordinary active exact compound `8000=30,B000=45,F201=0000,C401=00,D000=41`. The production-observed decoded confirmation tuple was `power=ON`, `mode=Fan`, `NANOE=OFF`, and `C401=00`. The standalone OFF frame with `RUN_STATUS=31` is used only when the pre-write confirmed state already has `power=OFF`. The previous two-phase transition hypothesis was disproved; no intermediate mode-only write is required. No write is replayed after either a GATT failure or an unmatched readback. Complete raw post-write `A1` captures were not retained; automated tests use exact complete frames reconstructed from these production-observed tuples in the existing captured frame envelope.
+
+A command whose full pre-write `A1` already exactly matches the requested state may be accepted if the firmware emits no post-write `A1`; no write is replayed. A mismatching or malformed post-write state remains unconfirmed. Later full polling can reconcile a pending result, and an unconfirmed command itself no longer counts toward radio availability failures because the successful GATT connection proves the transport path was available. Availability is still failed after three actual read/GATT/transport failures.
 
 `ERRORCODE` (`8400`) stores the error category and digits as ASCII bytes: for example, prefix `48` with digits `31 31` decodes to `H11`, while `46 39 39` decodes to `F99` (not the doubled hexadecimal text `H3131` or `F3939`).
 

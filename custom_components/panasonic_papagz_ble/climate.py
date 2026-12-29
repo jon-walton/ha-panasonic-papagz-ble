@@ -7,12 +7,12 @@ from typing import Any
 from homeassistant.components.climate import ClimateEntity
 from homeassistant.components.climate.const import ClimateEntityFeature, HVACMode
 from homeassistant.const import UnitOfTemperature
-from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
-from homeassistant.helpers.update_coordinator import CoordinatorEntity
+from homeassistant.exceptions import ServiceValidationError
 
 from .const import DOMAIN
-from .coordinator import CommandValidationError, PAPAGZCoordinator
-from .protocol import CommandIntent, HvacMode
+from .coordinator import PAPAGZCoordinator
+from .entity import PAPAGZCoordinatorEntity
+from .protocol import CommandIntent, FanMode, HvacMode, PresetMode, VanePosition
 
 _HA_HVAC_MODES = {
     HvacMode.AUTO: HVACMode.AUTO,
@@ -25,17 +25,17 @@ _HVAC_MODES_FROM_HA = {value: key for key, value in _HA_HVAC_MODES.items()}
 
 
 async def async_setup_entry(hass: Any, entry: Any, async_add_entities: Any) -> None:
-    """Create one read-only climate entity for a config entry."""
+    """Create one confirmed-state climate entity for a config entry."""
 
     coordinator: PAPAGZCoordinator = hass.data[DOMAIN][entry.entry_id]
     async_add_entities([PAPAGZClimate(coordinator)])
 
 
-class PAPAGZClimate(CoordinatorEntity[PAPAGZCoordinator], ClimateEntity):
-    """Expose and control confirmed PAPAGZ power, mode, and temperature."""
+class PAPAGZClimate(PAPAGZCoordinatorEntity, ClimateEntity):
+    """Expose and control confirmed PAPAGZ climate and airflow state."""
 
-    _attr_has_entity_name = True
     _attr_name = None
+    _attr_translation_key = "papagz"
     _attr_supported_features = ClimateEntityFeature(
         ClimateEntityFeature.TARGET_TEMPERATURE
         | ClimateEntityFeature.TURN_ON
@@ -55,61 +55,24 @@ class PAPAGZClimate(CoordinatorEntity[PAPAGZCoordinator], ClimateEntity):
 
     def __init__(self, coordinator: PAPAGZCoordinator) -> None:
         super().__init__(coordinator)
-        identity = coordinator.identity
-        if identity is None:
-            raise ValueError("PAPAGZ coordinator has no entry identity")
-        self._attr_unique_id = identity.dev_id
-        self._attr_device_info = {
-            "identifiers": {(DOMAIN, identity.dev_id)},
-            "manufacturer": "Panasonic",
-            "model": identity.model,
-            "name": identity.display_name,
-        }
         # The first public climate slice intentionally advertises only the
         # hardware-verified whole-degree CS-Y18KT10N behavior.
         self._attr_target_temperature_step = 1.0
 
     @property
     def supported_features(self) -> ClimateEntityFeature:
-        """Advertise the supported power, mode, and temperature controls."""
+        """Advertise only controls supplied by the confirmed capability set."""
 
-        return self._attr_supported_features
-
-    @property
-    def unique_id(self) -> str:
-        """Return the DevID-backed entity unique ID."""
-
-        return self._attr_unique_id
-
-    @property
-    def hvac_modes(self) -> list[HVACMode]:
-        """Return the supported confirmed-state modes."""
-
-        return list(self._attr_hvac_modes)
-
-    @property
-    def min_temp(self) -> float:
-        """Return the verified lower target-temperature bound."""
-
-        return self._attr_min_temp
-
-    @property
-    def max_temp(self) -> float:
-        """Return the verified upper target-temperature bound."""
-
-        return self._attr_max_temp
-
-    @property
-    def target_temperature_step(self) -> float:
-        """Return the verified whole-degree step."""
-
-        return self._attr_target_temperature_step
-
-    @property
-    def available(self) -> bool:
-        """Use the coordinator's three-failure availability policy."""
-
-        return self.coordinator.available
+        features = ClimateEntityFeature(self._attr_supported_features)
+        if self.coordinator.data is not None:
+            if self.coordinator.data.capabilities.fan_modes:
+                features |= ClimateEntityFeature.FAN_MODE
+            features |= ClimateEntityFeature.SWING_MODE
+            if self.coordinator.data.capabilities.horizontal_vane_modes:
+                features |= ClimateEntityFeature.SWING_HORIZONTAL_MODE
+            if len(self.coordinator.data.capabilities.preset_modes) > 1:
+                features |= ClimateEntityFeature.PRESET_MODE
+        return features
 
     @property
     def hvac_mode(self) -> HVACMode | None:
@@ -120,6 +83,85 @@ class PAPAGZClimate(CoordinatorEntity[PAPAGZCoordinator], ClimateEntity):
         if not self.coordinator.data.state.power:
             return HVACMode.OFF
         return _HA_HVAC_MODES[self.coordinator.data.state.mode]
+
+    @property
+    def fan_mode(self) -> str | None:
+        """Return the latest confirmed normalized fan mode."""
+
+        if self.coordinator.data is None:
+            return None
+        return self.coordinator.data.state.fan.value
+
+    @property
+    def fan_modes(self) -> list[str]:
+        """Return capability-derived public fan choices."""
+
+        if self.coordinator.data is None:
+            return []
+        return [mode.value for mode in self.coordinator.data.capabilities.fan_modes]
+
+    @property
+    def swing_mode(self) -> str | None:
+        """Return the latest confirmed vertical vane mode."""
+
+        if self.coordinator.data is None:
+            return None
+        return self.coordinator.data.state.vertical_vane.value
+
+    @property
+    def swing_modes(self) -> list[str]:
+        """Return capability-derived vertical vane choices."""
+
+        if self.coordinator.data is None:
+            return []
+        return [
+            mode.value
+            for mode in self.coordinator.data.capabilities.vertical_vane_modes
+        ]
+
+    @property
+    def swing_horizontal_mode(self) -> str | None:
+        """Return the latest confirmed horizontal vane mode."""
+
+        if self.coordinator.data is None or not self.swing_horizontal_modes:
+            return None
+        return self.coordinator.data.state.horizontal_vane.value
+
+    @property
+    def swing_horizontal_modes(self) -> list[str]:
+        """Return capability-derived horizontal vane choices."""
+
+        if self.coordinator.data is None:
+            return []
+        return [
+            mode.value
+            for mode in self.coordinator.data.capabilities.horizontal_vane_modes
+        ]
+
+    @property
+    def preset_mode(self) -> str | None:
+        """Return the latest confirmed comfort preset clamped to active preset_modes."""
+
+        if self.coordinator.data is None:
+            return None
+        preset = self.coordinator.data.state.preset_mode.value
+        active_modes = self.preset_modes
+        if preset in active_modes:
+            return preset
+        return PresetMode.NONE.value if PresetMode.NONE.value in active_modes else None
+
+    @property
+    def preset_modes(self) -> list[str]:
+        """Return capability-derived public preset choices."""
+
+        if self.coordinator.data is None:
+            return []
+        return [
+            mode.value
+            for mode in self.coordinator.data.capabilities.preset_modes_for_mode(
+                self.coordinator.data.state.mode
+            )
+        ]
 
     @property
     def native_target_temperature(self) -> float | None:
@@ -135,45 +177,21 @@ class PAPAGZClimate(CoordinatorEntity[PAPAGZCoordinator], ClimateEntity):
 
         return None
 
-    async def _async_write(
-        self,
-        *,
-        power: bool | None = None,
-        mode: HvacMode | None = None,
-        target_temperature: int | float | None = None,
-    ) -> None:
-        """Run one command transaction, surfacing transport failures to HA."""
-
-        try:
-            await self.coordinator.async_write_command(
-                CommandIntent(
-                    power=power,
-                    mode=mode,
-                    target_temperature=target_temperature,
-                )
-            )
-        except CommandValidationError as exc:
-            raise ServiceValidationError(str(exc)) from exc
-        except HomeAssistantError:
-            raise
-        except Exception as exc:
-            raise HomeAssistantError(f"PAPAGZ command failed: {exc}") from exc
-
     async def async_turn_on(self, **_kwargs: Any) -> None:
         """Power on the air conditioner and wait for confirmed state."""
 
-        await self._async_write(power=True)
+        await self._async_write_command(CommandIntent(power=True))
 
     async def async_turn_off(self, **_kwargs: Any) -> None:
         """Power off the air conditioner and wait for confirmed state."""
 
-        await self._async_write(power=False)
+        await self._async_write_command(CommandIntent(power=False))
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
         """Set a running mode, or turn the air conditioner off."""
 
         if hvac_mode == HVACMode.OFF:
-            await self._async_write(power=False)
+            await self._async_write_command(CommandIntent(power=False))
             return
         try:
             mode = _HVAC_MODES_FROM_HA[hvac_mode]
@@ -181,7 +199,49 @@ class PAPAGZClimate(CoordinatorEntity[PAPAGZCoordinator], ClimateEntity):
             raise ServiceValidationError(
                 f"unsupported HVAC mode: {hvac_mode!r}"
             ) from exc
-        await self._async_write(mode=mode)
+        await self._async_write_command(CommandIntent(mode=mode))
+
+    async def async_set_fan_mode(self, fan_mode: str) -> None:
+        """Set a supported fan mode; power state is validated after coalescing."""
+
+        if fan_mode not in self.fan_modes:
+            raise ServiceValidationError(f"unsupported fan mode: {fan_mode!r}")
+        await self._async_write_command(CommandIntent(fan=FanMode(fan_mode)))
+
+    async def async_set_swing_mode(self, swing_mode: str) -> None:
+        """Set a supported vertical vane mode without changing confirmed power."""
+
+        if swing_mode not in self.swing_modes:
+            raise ServiceValidationError(
+                f"unsupported vertical swing mode: {swing_mode!r}"
+            )
+        await self._async_write_command(
+            CommandIntent(vertical_vane=VanePosition(swing_mode))
+        )
+
+    async def async_set_swing_horizontal_mode(
+        self, swing_horizontal_mode: str
+    ) -> None:
+        """Set a supported horizontal vane mode without changing power."""
+
+        if swing_horizontal_mode not in self.swing_horizontal_modes:
+            raise ServiceValidationError(
+                f"unsupported horizontal swing mode: {swing_horizontal_mode!r}"
+            )
+        await self._async_write_command(
+            CommandIntent(horizontal_vane=VanePosition(swing_horizontal_mode))
+        )
+
+    async def async_set_preset_mode(self, preset_mode: str) -> None:
+        """Set a comfort preset; mode and capability rules are validated post-coalesce."""
+
+        try:
+            preset = PresetMode(preset_mode)
+        except ValueError as exc:
+            raise ServiceValidationError(
+                f"unsupported preset mode: {preset_mode!r}"
+            ) from exc
+        await self._async_write_command(CommandIntent(preset=preset))
 
     async def async_set_temperature(self, **kwargs: Any) -> None:
         """Set a whole-degree target, optionally with its HVAC mode."""
@@ -204,4 +264,6 @@ class PAPAGZClimate(CoordinatorEntity[PAPAGZCoordinator], ClimateEntity):
                 ) from exc
         # Fan-only validation happens after coalescing so a preceding pending
         # COOL/HEAT/etc. mode can make this otherwise-valid compound intent safe.
-        await self._async_write(mode=mode, target_temperature=temperature)
+        await self._async_write_command(
+            CommandIntent(mode=mode, target_temperature=temperature)
+        )

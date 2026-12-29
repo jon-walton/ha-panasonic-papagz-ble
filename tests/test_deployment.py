@@ -35,6 +35,7 @@ class DeploymentScriptTests(unittest.TestCase):
         env_content: str | None,
         *,
         inherited: dict[str, str] | None = None,
+        args: tuple[str, ...] = (),
     ) -> subprocess.CompletedProcess[str]:
         env_file = self.root / "local.env"
         if env_content is not None:
@@ -48,7 +49,7 @@ class DeploymentScriptTests(unittest.TestCase):
         if inherited:
             env.update(inherited)
         return subprocess.run(
-            [str(SCRIPT)],
+            [str(SCRIPT), *args],
             cwd=self.root,
             env=env,
             text=True,
@@ -103,7 +104,7 @@ class DeploymentScriptTests(unittest.TestCase):
 
         self.assertEqual(result.returncode, 0, result.stderr)
         calls = self.log.read_text().splitlines()
-        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(calls), 3)
         self.assertIn("ssh ", calls[0])
         self.assertIn("BatchMode=yes", calls[0])
         self.assertIn("homeassistant@ha-private.local", calls[0])
@@ -120,6 +121,21 @@ class DeploymentScriptTests(unittest.TestCase):
             calls[1],
         )
         self.assertNotIn(str(REPOSITORY) + "/tests", calls[1])
+        self.assertIn("ssh ", calls[2])
+        self.assertIn("ha core restart", calls[2])
+
+    def test_no_restart_flag_skips_ha_restart(self) -> None:
+        result = self.run_script(
+            "HA_HOST=ha-private.local\n"
+            "HA_USER=homeassistant\n"
+            "HA_CONFIG_DIR=/srv/home-assistant\n",
+            args=("--no-restart",),
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = self.log.read_text().splitlines()
+        self.assertEqual(len(calls), 2)
+        self.assertFalse(any("ha core restart" in call for call in calls))
 
 
 if __name__ == "__main__":

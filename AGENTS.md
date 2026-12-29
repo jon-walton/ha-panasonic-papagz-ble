@@ -10,7 +10,11 @@ Use the default five-label triage vocabulary. See `docs/agents/triage-labels.md`
 
 ### Domain docs
 
-Use the single-context domain layout. See `docs/agents/domain.md`.
+Read `CONTEXT.md` and relevant `docs/adr/` entries before exploring. See `docs/agents/domain.md`.
+
+### Verification & deployment
+
+Run `./scripts/check` before committing or reporting completion. Deploy updates with `scripts/deploy-to-home-assistant.sh` (restarts Home Assistant unless `--no-restart` is passed) and inspect live integration logs read-only with `scripts/ha-logs.sh`.
 
 ### Protocol evidence and review standards
 
