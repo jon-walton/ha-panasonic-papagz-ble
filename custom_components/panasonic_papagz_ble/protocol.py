@@ -1189,9 +1189,10 @@ def _encode_resolved_command(
         if confirmed_mode is None or confirmed_power is None:
             raise ProtocolError("nanoeX requires confirmed air-conditioner state")
         # C401=01 is also observed on live hardware during active Fan + nanoeX,
-        # and standalone nanoeX round-trip remains unverified (#23). Gate the
-        # standalone RUN_STATUS=0x31 path on confirmed_power=False so turning
-        # nanoeX off in active Fan never powers off the air conditioner.
+        # and #23 confirmed that ordinary power-off from standalone nanoeX
+        # produces the exact same latched state as dedicated standalone-off.
+        # Gate the standalone RUN_STATUS=0x31 path on confirmed_power=False so
+        # turning nanoeX off in active Fan never powers off the air conditioner.
         standalone = not confirmed_power
         if standalone:
             if not intent.nanoe and not confirmed_alone_nanoe:

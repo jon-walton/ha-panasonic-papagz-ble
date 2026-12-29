@@ -358,6 +358,56 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(transport.writes[0][1], bytes.fromhex(expected))
                 self.assertFalse(coordinator.data.state.alone_nanoe)
 
+    async def test_standalone_nanoex_off_via_climate_power_off_and_reconnect_latch(
+        self,
+    ) -> None:
+        from custom_components.panasonic_papagz_ble.switch import PAPAGZNanoeSwitch
+
+        transport = ControlGatt(
+            initial_state=A1_OFF,
+            confirmations=(A1_ACTIVE_FAN_NANOE_ON, A1_STANDALONE_OFF),
+        )
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(transport),
+                indication_timeout=0.01,
+            ),
+        )
+        await coordinator.async_refresh()
+        climate = PAPAGZClimate(coordinator)
+        nanoex = PAPAGZNanoeSwitch(coordinator)
+
+        self.assertEqual(climate.hvac_mode, HVACMode.OFF)
+        self.assertIs(nanoex.is_on, False)
+
+        await nanoex.async_turn_on()
+        self.assertEqual(climate.hvac_mode, HVACMode.FAN_ONLY)
+        self.assertIs(nanoex.is_on, True)
+
+        await climate.async_turn_off()
+        self.assertEqual(climate.hvac_mode, HVACMode.OFF)
+        self.assertIs(nanoex.is_on, False)
+        self.assertTrue(coordinator.data.state.nanoe)
+        self.assertTrue(coordinator.data.state.alone_nanoe)
+
+        # Simulate a later reconnect poll reading the latched 21-prop A1 state.
+        await coordinator.async_refresh()
+        self.assertEqual(climate.hvac_mode, HVACMode.OFF)
+        self.assertIs(nanoex.is_on, False)
+        self.assertTrue(coordinator.data.state.nanoe)
+        self.assertTrue(coordinator.data.state.alone_nanoe)
+        self.assertEqual(
+            [write[1].hex() for write in transport.writes],
+            [
+                "a0150580000130b0000145f201022000c4010101d0000141",
+                "a0080280000131d0000141",
+            ],
+        )
+
     async def test_feature_switch_state_does_not_change_without_matching_a1(self) -> None:
         from custom_components.panasonic_papagz_ble.switch import PAPAGZNanoeSwitch
 

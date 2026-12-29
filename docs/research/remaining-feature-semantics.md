@@ -203,11 +203,11 @@ active standalone nanoeX =
 
 **Hardware-verified standalone nanoeX round trip (`CS-Y18KT10N`, Game Room unit, issue #23):**
 
-- **Normal power-off from Heat + nanoeX ON (`a0090280000131d0000141`):** confirmed `8000=31`, `B000=43`, `F201=2000`, `C401=00`.
+- **Normal power-off from Heat + nanoeX ON (`8000=31, D000=41`):** confirmed `8000=31`, `B000=43`, `F201=2000`, `C401=00`.
 - **Off → standalone nanoeX ON (`a0150580000130b0000145f201022000c4010101d0000141`):** confirmed `8000=30`, `B000=45`, `F201=2000`, `C401=01`; human-confirmed physical unit turned on.
 - **Standalone nanoeX ON → dedicated standalone OFF (`a0150580000131b0000145f201022000c4010101d0000141`):** confirmed `8000=31`, `B000=45`, `F201=2000`, `C401=01`; human-confirmed physical unit turned off.
 - **Disconnect/reconnect readback:** 21-property `A1` persisted `8000=31`, `B000=45`, `F201=2000`, `C401=01`, proving `F201=2000` and `C401=01` remain latched while `RUN_STATUS=OFF`.
-- **Ordinary climate power-off (`a0090280000131d0000141`) from active standalone nanoeX:** produced the exact same 16-property post-write `A1` and 21-property reconnect `A1` byte-for-byte as dedicated standalone OFF (`8000=31`, `B000=45`, `F201=2000`, `C401=01`).
+- **Ordinary climate power-off (`8000=31, D000=41`) from active standalone nanoeX:** produced the exact same 16-property post-write `A1` and 21-property reconnect `A1` byte-for-byte as dedicated standalone OFF (`8000=31`, `B000=45`, `F201=2000`, `C401=01`).
 - **HA switch-off caveat:** Because active ordinary `Fan + nanoeX` also reports `C401=01`, `protocol.py` gates `RUN_STATUS=31` on `confirmed_power=False`; toggling the `nanoex` switch off while standalone nanoeX is running currently sends `8000=30, B000=45, F201=0000, C401=00` (keeping Fan running) rather than `8000=31`, while `climate.turn_off` powers down standalone nanoeX cleanly.
 
 ### 2.3 Home Assistant model
