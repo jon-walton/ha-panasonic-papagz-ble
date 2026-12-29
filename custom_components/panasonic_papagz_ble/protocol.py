@@ -711,26 +711,76 @@ class ConfirmedState:
         )
 
     def with_restored_optional_state(
-        self,
-        *,
-        illumination: bool | None = None,
-        aux_heat: bool | None = None,
-        self_clean: bool | None = None,
+        self, optional: OptionalSwitchState | None
     ) -> ConfirmedState:
         """Seed omitted optional fields from pre-restart storage without synthesizing EPCs."""
 
+        if optional is None:
+            return self
         return replace(
             self,
             illumination=(
-                illumination if 0xC101 not in self.properties and self.illumination is None else self.illumination
+                optional.illumination
+                if 0xC101 not in self.properties and self.illumination is None
+                else self.illumination
             ),
             aux_heat=(
-                aux_heat if 0x6C01 not in self.properties and self.aux_heat is None else self.aux_heat
+                optional.aux_heat
+                if 0x6C01 not in self.properties and self.aux_heat is None
+                else self.aux_heat
             ),
             self_clean=(
-                self_clean if 0x1201 not in self.properties and self.self_clean is None else self.self_clean
+                optional.self_clean
+                if 0x1201 not in self.properties and self.self_clean is None
+                else self.self_clean
             ),
         )
+
+
+@dataclass(frozen=True)
+class OptionalSwitchState:
+    """Validated optional switch state persisted across graceful restarts."""
+
+    illumination: bool | None = None
+    aux_heat: bool | None = None
+    self_clean: bool | None = None
+
+    @classmethod
+    def from_confirmed_state(cls, state: ConfirmedState) -> OptionalSwitchState:
+        """Extract confirmed optional switch states safe to persist across restarts."""
+
+        return cls(
+            illumination=state.illumination,
+            aux_heat=state.aux_heat,
+            self_clean=False if state.self_clean is False else None,
+        )
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> OptionalSwitchState | None:
+        """Parse persisted storage defensively; ignore invalid fields or self_clean=True."""
+
+        if not isinstance(raw, dict):
+            return None
+        illumination = raw.get("illumination")
+        aux_heat = raw.get("aux_heat")
+        parsed = cls(
+            illumination=illumination if isinstance(illumination, bool) else None,
+            aux_heat=aux_heat if isinstance(aux_heat, bool) else None,
+            self_clean=False if raw.get("self_clean") is False else None,
+        )
+        return parsed if parsed.to_dict() else None
+
+    def to_dict(self) -> dict[str, bool]:
+        """Serialize only non-None fields (self_clean is never persisted as True)."""
+
+        payload: dict[str, bool] = {}
+        if self.illumination is not None:
+            payload["illumination"] = self.illumination
+        if self.aux_heat is not None:
+            payload["aux_heat"] = self.aux_heat
+        if self.self_clean is False:
+            payload["self_clean"] = False
+        return payload
 
 
 _DEVID_PATTERN = re.compile(
@@ -1428,6 +1478,18 @@ def _plan_relative_timer(
     return b"\x01" + resolved_minutes.to_bytes(2, "big"), True, resolved_minutes
 
 
+def _resolve_aux_heat_carry(
+    intent_aux_heat: bool | None,
+    confirmed_aux_heat: bool | None,
+    *,
+    error_message: str,
+) -> bool:
+    value = intent_aux_heat if intent_aux_heat is not None else confirmed_aux_heat
+    if value is None:
+        raise ProtocolError(error_message)
+    return value
+
+
 def _encode_resolved_command(
     intent: CommandIntent,
     ctx: _ResolvedCommand,
@@ -1553,15 +1615,11 @@ def _encode_resolved_command(
                 _tlv(0xB000, bytes((_HVAC_MODE_BYTES[ctx.parsed_mode],)))
             )
             if ctx.parsed_mode == HvacMode.HEAT:
-                aux_heat_carry = (
-                    intent.aux_heat
-                    if intent.aux_heat is not None
-                    else confirmed_aux_heat
+                aux_heat_carry = _resolve_aux_heat_carry(
+                    intent.aux_heat,
+                    confirmed_aux_heat,
+                    error_message="Heat mode requires confirmed Auxiliary Heat state",
                 )
-                if aux_heat_carry is None:
-                    raise ProtocolError(
-                        "Heat mode requires confirmed Auxiliary Heat state"
-                    )
                 properties.append(
                     _tlv(0x6C01, b"\x01" if aux_heat_carry else b"\x00")
                 )
@@ -1614,15 +1672,11 @@ def _encode_resolved_command(
                     _tlv(0xF201, b"\x20\x00" if confirmed_nanoe else b"\x00\x00")
                 )
             elif ctx.parsed_mode == HvacMode.HEAT:
-                aux_heat_carry = (
-                    intent.aux_heat
-                    if intent.aux_heat is not None
-                    else confirmed_aux_heat
+                aux_heat_carry = _resolve_aux_heat_carry(
+                    intent.aux_heat,
+                    confirmed_aux_heat,
+                    error_message="Heat mode requires confirmed Auxiliary Heat state",
                 )
-                if aux_heat_carry is None:
-                    raise ProtocolError(
-                        "Heat mode requires confirmed Auxiliary Heat state"
-                    )
                 properties.append(
                     _tlv(0x6C01, b"\x01" if aux_heat_carry else b"\x00")
                 )
@@ -1636,19 +1690,15 @@ def _encode_resolved_command(
         if (
             ctx.power is True
             and ctx.parsed_mode is None
-            and ctx.parsed_preset is None
+            and ctx.parsed_preset in (None, PresetMode.NONE)
             and confirmed_power is False
             and confirmed_mode == HvacMode.HEAT
         ):
-            aux_heat_carry = (
-                intent.aux_heat
-                if intent.aux_heat is not None
-                else confirmed_aux_heat
+            aux_heat_carry = _resolve_aux_heat_carry(
+                intent.aux_heat,
+                confirmed_aux_heat,
+                error_message="power-on in Heat mode requires confirmed Auxiliary Heat state",
             )
-            if aux_heat_carry is None:
-                raise ProtocolError(
-                    "power-on in Heat mode requires confirmed Auxiliary Heat state"
-                )
             _set_tlv(
                 properties,
                 0x6C01,

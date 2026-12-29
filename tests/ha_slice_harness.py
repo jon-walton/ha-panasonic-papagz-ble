@@ -399,10 +399,13 @@ if "homeassistant" not in sys.modules:
     modules["homeassistant.components.climate.const"].ClimateEntityFeature = ClimateEntityFeature
     modules["homeassistant.components.climate.const"].HVACMode = HVACMode
     class FakeStore:
-        def __init__(self, hass, version: int, key: str) -> None:
+        def __init__(
+            self, hass, version: int, key: str, *, atomic_writes: bool = False
+        ) -> None:
             self._hass = hass
             self.version = version
             self.key = key
+            self.atomic_writes = atomic_writes
 
         def _bucket(self) -> dict:
             storage = getattr(self._hass, "_fake_storage", None)
@@ -411,15 +414,25 @@ if "homeassistant" not in sys.modules:
                 setattr(self._hass, "_fake_storage", storage)
             return storage
 
+        def _maybe_raise(self, op: str) -> None:
+            errors = getattr(self._hass, "_fake_storage_errors", None)
+            if isinstance(errors, dict) and op in errors:
+                exc = errors[op]
+                if exc is not None:
+                    raise exc
+
         async def async_load(self):
-            raw = self._bucket().get((self.version, self.key))
+            self._maybe_raise("load")
+            raw = self._bucket().get(self.key)
             return json.loads(json.dumps(raw)) if raw is not None else None
 
         async def async_save(self, data) -> None:
-            self._bucket()[(self.version, self.key)] = json.loads(json.dumps(data))
+            self._maybe_raise("save")
+            self._bucket()[self.key] = json.loads(json.dumps(data))
 
         async def async_remove(self) -> None:
-            self._bucket().pop((self.version, self.key), None)
+            self._maybe_raise("remove")
+            self._bucket().pop(self.key, None)
 
     modules["homeassistant.helpers.storage"].Store = FakeStore
     modules["homeassistant.const"].EVENT_HOMEASSISTANT_STOP = "homeassistant_stop"
@@ -440,6 +453,7 @@ if "homeassistant" not in sys.modules:
 
 from custom_components.panasonic_papagz_ble import (  # noqa: E402
     async_migrate_entry,
+    async_remove_entry,
     async_setup_entry,
     async_unload_entry,
 )

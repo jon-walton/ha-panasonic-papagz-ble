@@ -574,7 +574,11 @@ class PapagzClient:
                     await collection.wait(self._indication_timeout)
                 except TimeoutError:
                     if (
-                        expected.matches(pre_write_state)
+                        expected.matches(
+                            pre_write_state,
+                            allow_omitted_epcs=frozenset({0x6C01, 0xC101})
+                            - readback_epcs,
+                        )
                         and not collection.saw_unmatched_state
                     ):
                         _LOGGER.info(

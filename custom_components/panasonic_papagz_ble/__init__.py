@@ -48,9 +48,30 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         command_setup_attempts=DEFAULT_COMMAND_SETUP_ATTEMPTS,
     )
 
-    restore = getattr(coordinator, "async_restore_optional_state", None)
-    if callable(restore):
-        await restore()
+    load_optional = getattr(coordinator, "async_load_optional_state", None)
+    if callable(load_optional):
+        await load_optional()
+
+    hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
+    try:
+        await hass.config_entries.async_forward_entry_setups(
+            entry,
+            (
+                Platform.CLIMATE,
+                Platform.BUTTON,
+                Platform.SWITCH,
+                Platform.NUMBER,
+                Platform.BINARY_SENSOR,
+                Platform.SENSOR,
+            ),
+        )
+    except BaseException:
+        hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
+        raise
+
+    clear_store = getattr(coordinator, "async_clear_optional_state_store", None)
+    if callable(clear_store):
+        await clear_store()
 
     bus = getattr(hass, "bus", None)
     async_listen_once = getattr(bus, "async_listen_once", None)
@@ -68,19 +89,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         register_stop = getattr(coordinator, "register_stop_unsubscriber", None)
         if callable(register_stop):
             register_stop(unsub)
-
-    hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
-    await hass.config_entries.async_forward_entry_setups(
-        entry,
-        (
-            Platform.CLIMATE,
-            Platform.BUTTON,
-            Platform.SWITCH,
-            Platform.NUMBER,
-            Platform.BINARY_SENSOR,
-            Platform.SENSOR,
-        ),
-    )
     request_refresh = getattr(
         coordinator, "async_request_refresh", coordinator.async_refresh
     )
@@ -140,6 +148,14 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             if callable(shutdown):
                 await shutdown()
     return unloaded
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Clean up persisted restart state when a config entry is deleted."""
+
+    from .coordinator import async_remove_optional_state_store
+
+    await async_remove_optional_state_store(hass, entry.entry_id)
 
 
 async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:

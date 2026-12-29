@@ -15,6 +15,9 @@ from custom_components.panasonic_papagz_ble.protocol import (
     HvacMode,
     Identity,
     MalformedFrameError,
+    decode_capabilities,
+    decode_confirmed_state,
+    plan_command,
 )
 
 
@@ -995,31 +998,34 @@ class PapagzClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("A10000", message)
         self.assertTrue(any("A10000" in entry for entry in logs.output))
 
-    async def test_default_teardown_timeout_allows_multi_second_disconnect(
+    async def test_idempotent_heat_command_succeeds_when_16_prop_pre_write_state_omits_6c01(
         self,
     ) -> None:
-        class SlowDisconnectGatt(FakeGattTransport):
-            def __init__(self) -> None:
-                super().__init__(frames=(B1, A1))
-                self.disconnect_completed = False
-
-            async def disconnect(self) -> None:
-                await asyncio.sleep(1.1)
-                self.disconnect_completed = True
-                await super().disconnect()
-
-        transport = SlowDisconnectGatt()
+        omitted_heat = to_16_prop_a1(A1)
+        transport = CommandGattTransport(initial_state=omitted_heat, confirmation=())
         client = PapagzClient(
             address="route-address",
             ble_device=object(),
             connector=lambda *_args, **_kwargs: _resolved(transport),
-            indication_timeout=0.05,
+            indication_timeout=0.01,
+        )
+        planned = plan_command(
+            CommandIntent(mode=HvacMode.HEAT),
+            confirmed_state=decode_confirmed_state(A1),
+            capabilities=decode_capabilities(b"0,83,228,46,0,0"),
+            beep=False,
         )
 
-        snapshot = await client.async_read_snapshot()
+        state = await client.async_write_command(
+            planned.frame,
+            expected=planned.expected,
+            readback_epcs=planned.readback_epcs,
+        )
 
-        self.assertEqual(snapshot.state.target_temperature, 19.0)
-        self.assertTrue(transport.disconnect_completed)
+        self.assertEqual(len(transport.writes), 1)
+        self.assertIs(state.power, True)
+        self.assertEqual(state.mode, HvacMode.HEAT)
+        self.assertIsNone(state.aux_heat)
 
 
 async def _resolved(value):

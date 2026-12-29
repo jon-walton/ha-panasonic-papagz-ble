@@ -4,6 +4,7 @@ import unittest
 from custom_components.panasonic_papagz_ble.protocol import (
     FanMode,
     CommandIntent,
+    OptionalSwitchState,
     PresetMode,
     HvacMode,
     MalformedFrameError,
@@ -1162,6 +1163,13 @@ class CommandPlanningTests(unittest.TestCase):
                 capabilities=caps,
                 beep=False,
             )
+        with self.assertRaises(ProtocolError):
+            plan_command(
+                CommandIntent(power=True, preset=PresetMode.NONE),
+                confirmed_state=off_heat_state,
+                capabilities=caps,
+                beep=False,
+            )
 
         power_on_silent = plan_command(
             CommandIntent(power=True, aux_heat=False),
@@ -1182,6 +1190,24 @@ class CommandPlanningTests(unittest.TestCase):
         )
         self.assertEqual(power_on_beep.frame.hex(), "a00c03800001306c010100d0000141")
 
+        power_on_aux_on_silent = plan_command(
+            CommandIntent(power=True, aux_heat=True),
+            confirmed_state=off_heat_state,
+            capabilities=caps,
+            beep=False,
+        )
+        self.assertEqual(power_on_aux_on_silent.frame.hex(), "a00802800001306c010101")
+        power_on_none_aux_off = plan_command(
+            CommandIntent(power=True, preset=PresetMode.NONE, aux_heat=False),
+            confirmed_state=off_heat_state,
+            capabilities=caps,
+            beep=False,
+        )
+        self.assertEqual(
+            power_on_none_aux_off.frame.hex(),
+            "a014056f0101006e0101006d010100800001306c010100",
+        )
+
         omitted_on_cool = omitted_off_heat.replace(
             bytes.fromhex("80000131"), bytes.fromhex("80000130")
         ).replace(bytes.fromhex("b0000143"), bytes.fromhex("b0000142"))
@@ -1198,6 +1224,16 @@ class CommandPlanningTests(unittest.TestCase):
         )
         self.assertIs(to_heat_silent.expected.aux_heat, False)
         self.assertEqual(to_heat_silent.readback_epcs, frozenset({0x6C01}))
+        to_heat_beep = plan_command(
+            CommandIntent(mode=HvacMode.HEAT, aux_heat=True),
+            confirmed_state=on_cool_state,
+            capabilities=caps,
+            beep=True,
+        )
+        self.assertEqual(
+            to_heat_beep.frame.hex(),
+            "a01806b300011380000130b00001436c010101c4010100d0000141",
+        )
 
         to_sleep_heat_silent = plan_command(
             CommandIntent(
@@ -1217,6 +1253,67 @@ class CommandPlanningTests(unittest.TestCase):
         self.assertEqual(
             to_sleep_heat_silent.readback_epcs, frozenset({0x6C01, 0xC101})
         )
+        to_sleep_heat_beep = plan_command(
+            CommandIntent(
+                mode=HvacMode.HEAT,
+                preset=PresetMode.SLEEP,
+                aux_heat=True,
+            ),
+            confirmed_state=on_cool_state,
+            capabilities=caps,
+            beep=True,
+        )
+        self.assertEqual(
+            to_sleep_heat_beep.frame.hex(),
+            "a02c0b6d0101016f0101006e010100a000013180000130c1010101b00001436c010101c4010100b3000113d0000141",
+        )
+
+    def test_optional_switch_state_and_with_restored_optional_state(self) -> None:
+        omitted_on = decode_confirmed_state(
+            bytes.fromhex(
+                "a14e108000013084000a2a00000b01000000000088000142a0000141b0000143"
+                "b30001130d0101436d0101006e0101006f010100c0010100c4010100c80103000168"
+                "c90103000168f201022000f4010141"
+            )
+        )
+        # Inferred power=True does NOT synthesize self_clean=False in persistence
+        self.assertEqual(
+            OptionalSwitchState.from_confirmed_state(omitted_on),
+            OptionalSwitchState(illumination=None, aux_heat=None, self_clean=None),
+        )
+        self.assertIsNone(OptionalSwitchState.from_dict(["bad"]))
+        self.assertIsNone(OptionalSwitchState.from_dict({"self_clean": True}))
+        parsed = OptionalSwitchState.from_dict(
+            {"illumination": True, "aux_heat": False, "self_clean": False}
+        )
+        self.assertEqual(
+            parsed,
+            OptionalSwitchState(illumination=True, aux_heat=False, self_clean=False),
+        )
+
+        # Restored values populate omitted EPCs without synthesizing raw properties
+        seeded = omitted_on.with_restored_optional_state(parsed)
+        self.assertIs(seeded.illumination, True)
+        self.assertIs(seeded.aux_heat, False)
+        self.assertIs(seeded.self_clean, False)
+        self.assertNotIn(0xC101, seeded.properties)
+        self.assertNotIn(0x6C01, seeded.properties)
+        self.assertNotIn(0x1201, seeded.properties)
+
+        # Present EPCs (even an unmapped byte decoding to None) are never overridden
+        present_unmapped_c101 = decode_confirmed_state(
+            bytes.fromhex(
+                "a152118000013084000a2a00000b01000000000088000142a0000141b0000143"
+                "b30001130d0101436d0101006e0101006f010100c0010100c1010102c4010100"
+                "c80103000168c90103000168f201022000f4010141"
+            )
+        )
+        self.assertIn(0xC101, present_unmapped_c101.properties)
+        self.assertIsNone(present_unmapped_c101.illumination)
+        not_overridden = present_unmapped_c101.with_restored_optional_state(parsed)
+        self.assertIsNone(not_overridden.illumination)
+        self.assertIs(not_overridden.aux_heat, False)
+        self.assertIs(not_overridden.self_clean, False)
 
 
 if __name__ == "__main__":
