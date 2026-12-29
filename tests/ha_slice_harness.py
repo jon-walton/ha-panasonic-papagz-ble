@@ -265,6 +265,9 @@ if "homeassistant" not in sys.modules:
         "homeassistant.helpers.update_coordinator": ModuleType(
             "homeassistant.helpers.update_coordinator"
         ),
+        "homeassistant.helpers.storage": ModuleType(
+            "homeassistant.helpers.storage"
+        ),
         "homeassistant.components": ModuleType("homeassistant.components"),
         "homeassistant.components.button": ModuleType("homeassistant.components.button"),
         "homeassistant.components.number": ModuleType("homeassistant.components.number"),
@@ -395,6 +398,31 @@ if "homeassistant" not in sys.modules:
     modules["homeassistant.components.climate"].ClimateEntity = FakeClimateEntity
     modules["homeassistant.components.climate.const"].ClimateEntityFeature = ClimateEntityFeature
     modules["homeassistant.components.climate.const"].HVACMode = HVACMode
+    class FakeStore:
+        def __init__(self, hass, version: int, key: str) -> None:
+            self._hass = hass
+            self.version = version
+            self.key = key
+
+        def _bucket(self) -> dict:
+            storage = getattr(self._hass, "_fake_storage", None)
+            if storage is None:
+                storage = {}
+                setattr(self._hass, "_fake_storage", storage)
+            return storage
+
+        async def async_load(self):
+            raw = self._bucket().get((self.version, self.key))
+            return json.loads(json.dumps(raw)) if raw is not None else None
+
+        async def async_save(self, data) -> None:
+            self._bucket()[(self.version, self.key)] = json.loads(json.dumps(data))
+
+        async def async_remove(self) -> None:
+            self._bucket().pop((self.version, self.key), None)
+
+    modules["homeassistant.helpers.storage"].Store = FakeStore
+    modules["homeassistant.const"].EVENT_HOMEASSISTANT_STOP = "homeassistant_stop"
     modules["homeassistant.const"].UnitOfTemperature = UnitOfTemperature
     modules["homeassistant.const"].UnitOfTime = UnitOfTime
     modules["homeassistant.const"].PERCENTAGE = "%"

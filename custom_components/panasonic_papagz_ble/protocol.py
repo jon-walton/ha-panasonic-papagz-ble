@@ -710,6 +710,28 @@ class ConfirmedState:
             ),
         )
 
+    def with_restored_optional_state(
+        self,
+        *,
+        illumination: bool | None = None,
+        aux_heat: bool | None = None,
+        self_clean: bool | None = None,
+    ) -> ConfirmedState:
+        """Seed omitted optional fields from pre-restart storage without synthesizing EPCs."""
+
+        return replace(
+            self,
+            illumination=(
+                illumination if 0xC101 not in self.properties and self.illumination is None else self.illumination
+            ),
+            aux_heat=(
+                aux_heat if 0x6C01 not in self.properties and self.aux_heat is None else self.aux_heat
+            ),
+            self_clean=(
+                self_clean if 0x1201 not in self.properties and self.self_clean is None else self.self_clean
+            ),
+        )
+
 
 _DEVID_PATTERN = re.compile(
     r"^(?P<mac>[0-9A-F]{12})_(?P<category>[0-9A-F]{4})_(?P<model>.+)$"
@@ -1531,12 +1553,17 @@ def _encode_resolved_command(
                 _tlv(0xB000, bytes((_HVAC_MODE_BYTES[ctx.parsed_mode],)))
             )
             if ctx.parsed_mode == HvacMode.HEAT:
-                if confirmed_aux_heat is None:
+                aux_heat_carry = (
+                    intent.aux_heat
+                    if intent.aux_heat is not None
+                    else confirmed_aux_heat
+                )
+                if aux_heat_carry is None:
                     raise ProtocolError(
                         "Heat mode requires confirmed Auxiliary Heat state"
                     )
                 properties.append(
-                    _tlv(0x6C01, b"\x01" if confirmed_aux_heat else b"\x00")
+                    _tlv(0x6C01, b"\x01" if aux_heat_carry else b"\x00")
                 )
             properties.append(_tlv(0xC401, b"\x00"))
         if ctx.temperature_raw is not None:
@@ -1587,12 +1614,17 @@ def _encode_resolved_command(
                     _tlv(0xF201, b"\x20\x00" if confirmed_nanoe else b"\x00\x00")
                 )
             elif ctx.parsed_mode == HvacMode.HEAT:
-                if confirmed_aux_heat is None:
+                aux_heat_carry = (
+                    intent.aux_heat
+                    if intent.aux_heat is not None
+                    else confirmed_aux_heat
+                )
+                if aux_heat_carry is None:
                     raise ProtocolError(
                         "Heat mode requires confirmed Auxiliary Heat state"
                     )
                 properties.append(
-                    _tlv(0x6C01, b"\x01" if confirmed_aux_heat else b"\x00")
+                    _tlv(0x6C01, b"\x01" if aux_heat_carry else b"\x00")
                 )
             if confirmed_moist_cool and ctx.parsed_mode != HvacMode.COOL:
                 # Live hardware leaves 6E01=01 active when switching directly
@@ -1608,14 +1640,19 @@ def _encode_resolved_command(
             and confirmed_power is False
             and confirmed_mode == HvacMode.HEAT
         ):
-            if confirmed_aux_heat is None:
+            aux_heat_carry = (
+                intent.aux_heat
+                if intent.aux_heat is not None
+                else confirmed_aux_heat
+            )
+            if aux_heat_carry is None:
                 raise ProtocolError(
                     "power-on in Heat mode requires confirmed Auxiliary Heat state"
                 )
             _set_tlv(
                 properties,
                 0x6C01,
-                b"\x01" if confirmed_aux_heat else b"\x00",
+                b"\x01" if aux_heat_carry else b"\x00",
             )
         if intent.aux_heat is not None:
             expected_mode = ctx.parsed_mode or confirmed_mode

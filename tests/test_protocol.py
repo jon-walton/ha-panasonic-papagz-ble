@@ -1143,6 +1143,81 @@ class CommandPlanningTests(unittest.TestCase):
                 beep=True,
             )
 
+    def test_explicit_aux_heat_intent_allows_heat_transitions_when_confirmed_aux_heat_is_none(
+        self,
+    ) -> None:
+        caps = decode_capabilities(b"0,83,228,46,0,0")
+        omitted_off_heat = bytes.fromhex(
+            "a14e108000013184000a2a00000b01000000000088000142a0000141b0000143"
+            "b30001130d0101436d0101006e0101006f010100c0010100c4010100c80103000168"
+            "c90103000168f201022000f4010141"
+        )
+        off_heat_state = decode_confirmed_state(omitted_off_heat)
+        self.assertIsNone(off_heat_state.aux_heat)
+
+        with self.assertRaises(ProtocolError):
+            plan_command(
+                CommandIntent(power=True),
+                confirmed_state=off_heat_state,
+                capabilities=caps,
+                beep=False,
+            )
+
+        power_on_silent = plan_command(
+            CommandIntent(power=True, aux_heat=False),
+            confirmed_state=off_heat_state,
+            capabilities=caps,
+            beep=False,
+        )
+        self.assertEqual(power_on_silent.frame.hex(), "a00802800001306c010100")
+        self.assertIs(power_on_silent.expected.power, True)
+        self.assertIs(power_on_silent.expected.aux_heat, False)
+        self.assertEqual(power_on_silent.readback_epcs, frozenset({0x6C01}))
+
+        power_on_beep = plan_command(
+            CommandIntent(power=True, aux_heat=False),
+            confirmed_state=off_heat_state,
+            capabilities=caps,
+            beep=True,
+        )
+        self.assertEqual(power_on_beep.frame.hex(), "a00c03800001306c010100d0000141")
+
+        omitted_on_cool = omitted_off_heat.replace(
+            bytes.fromhex("80000131"), bytes.fromhex("80000130")
+        ).replace(bytes.fromhex("b0000143"), bytes.fromhex("b0000142"))
+        on_cool_state = decode_confirmed_state(omitted_on_cool)
+        to_heat_silent = plan_command(
+            CommandIntent(mode=HvacMode.HEAT, aux_heat=False),
+            confirmed_state=on_cool_state,
+            capabilities=caps,
+            beep=False,
+        )
+        self.assertEqual(
+            to_heat_silent.frame.hex(),
+            "a01405b300011380000130b00001436c010100c4010100",
+        )
+        self.assertIs(to_heat_silent.expected.aux_heat, False)
+        self.assertEqual(to_heat_silent.readback_epcs, frozenset({0x6C01}))
+
+        to_sleep_heat_silent = plan_command(
+            CommandIntent(
+                mode=HvacMode.HEAT,
+                preset=PresetMode.SLEEP,
+                aux_heat=False,
+            ),
+            confirmed_state=on_cool_state,
+            capabilities=caps,
+            beep=False,
+        )
+        self.assertEqual(
+            to_sleep_heat_silent.frame.hex(),
+            "a0280a6d0101016f0101006e010100a000013180000130c1010101b00001436c010100c4010100b3000113",
+        )
+        self.assertIs(to_sleep_heat_silent.expected.aux_heat, False)
+        self.assertEqual(
+            to_sleep_heat_silent.readback_epcs, frozenset({0x6C01, 0xC101})
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4157,6 +4157,364 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
         await coordinator.async_refresh()
         self.assertTrue(sensor.is_on)
 
+    async def test_self_clean_switch_is_off_when_power_on_even_if_1201_omitted(self) -> None:
+        from custom_components.panasonic_papagz_ble.switch import PAPAGZSelfCleanSwitch
+
+        on_16_prop = to_16_prop_a1(A1)
+        off_16_prop = to_16_prop_a1(A1_OFF)
+
+        on_coordinator = PAPAGZCoordinator(
+            SimpleNamespace(),
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(
+                    DiscoveryGatt((B1, on_16_prop))
+                ),
+                indication_timeout=0.01,
+            ),
+        )
+        await on_coordinator.async_refresh()
+        self.assertIs(PAPAGZSelfCleanSwitch(on_coordinator).is_on, False)
+
+        off_coordinator = PAPAGZCoordinator(
+            SimpleNamespace(),
+            "address-two",
+            client=PapagzClient(
+                address="address-two",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(
+                    DiscoveryGatt((B1, off_16_prop))
+                ),
+                indication_timeout=0.01,
+            ),
+        )
+        await off_coordinator.async_refresh()
+        self.assertIsNone(PAPAGZSelfCleanSwitch(off_coordinator).is_on)
+
+    async def test_optional_state_saves_before_restart_and_restores_and_clears_on_startup(
+        self,
+    ) -> None:
+        from custom_components.panasonic_papagz_ble.switch import (
+            PAPAGZAuxHeatSwitch,
+            PAPAGZIlluminationSwitch,
+            PAPAGZSelfCleanSwitch,
+        )
+        from homeassistant.helpers.storage import Store
+
+        class FakeBus:
+            def __init__(self) -> None:
+                self.listeners: dict[str, list[Any]] = {}
+
+            def async_listen_once(self, event_type: str, callback: Any):
+                bucket = self.listeners.setdefault(event_type, [])
+                bucket.append(callback)
+
+                def remove() -> None:
+                    if callback not in bucket:
+                        raise ValueError("listener already removed")
+                    bucket.remove(callback)
+
+                return remove
+
+            async def async_fire_stop(self) -> None:
+                callbacks = list(self.listeners.pop("homeassistant_stop", []))
+                for callback in callbacks:
+                    await callback(SimpleNamespace(event_type="homeassistant_stop"))
+
+        class FakeConfigEntries:
+            async def async_forward_entry_setups(self, _entry, _platforms) -> None:
+                return None
+
+            async def async_unload_platforms(self, _entry, _platforms) -> bool:
+                return True
+
+        shared_storage: dict[Any, Any] = {}
+
+        def make_hass():
+            return SimpleNamespace(
+                data={},
+                bus=FakeBus(),
+                config_entries=FakeConfigEntries(),
+                _fake_storage=shared_storage,
+                async_create_task=lambda coroutine: asyncio.create_task(coroutine),
+            )
+
+        entry = SimpleNamespace(
+            entry_id="entry-restart",
+            unique_id="B812DAFA44CC_0900_CS-Y18KT10N",
+            data={"address": "address-one"},
+            options={"beep_on_command": True},
+        )
+
+        # Run 1: unit starts with full 21-prop Heat (aux_heat=True, illumination=True),
+        # then turns OFF (aux_heat entity becomes unavailable) before HA stops.
+        off_confirm_16 = to_16_prop_a1(A1_OFF)
+        run1_transport = ControlGatt(
+            initial_state=A1,
+            confirmations=(off_confirm_16,),
+            realistic_16_prop=False,
+        )
+        hass1 = make_hass()
+        with patch(
+            "custom_components.panasonic_papagz_ble.coordinator.PapagzClient",
+            side_effect=lambda **kwargs: PapagzClient(
+                **{
+                    **kwargs,
+                    "connector": lambda *_a, **_k: _resolved(run1_transport),
+                    "indication_timeout": 0.01,
+                    "ble_device": object(),
+                }
+            ),
+        ):
+            self.assertTrue(await async_setup_entry(hass1, entry))
+            coord1 = hass1.data["panasonic_papagz_ble"][entry.entry_id]
+            await coord1.initial_refresh_task
+            await PAPAGZClimate(coord1).async_turn_off()
+            self.assertFalse(PAPAGZAuxHeatSwitch(coord1).available)
+
+            # Simulate HA stop event before restart
+            await hass1.bus.async_fire_stop()
+
+        store_probe = Store(hass1, 1, "panasonic_papagz_ble.entry-restart")
+        saved_after_stop = await store_probe.async_load()
+        self.assertEqual(
+            saved_after_stop,
+            {"illumination": True, "aux_heat": True, "self_clean": False},
+        )
+
+        # Run 2: fresh HA instance starts up while unit only emits 16-prop A1 frames.
+        power_on_16 = to_16_prop_a1(A1)
+        run2_transport = ControlGatt(
+            initial_state=off_confirm_16,
+            confirmations=(power_on_16,),
+            realistic_16_prop=False,
+        )
+        hass2 = make_hass()
+        with patch(
+            "custom_components.panasonic_papagz_ble.coordinator.PapagzClient",
+            side_effect=lambda **kwargs: PapagzClient(
+                **{
+                    **kwargs,
+                    "connector": lambda *_a, **_k: _resolved(run2_transport),
+                    "indication_timeout": 0.01,
+                    "ble_device": object(),
+                }
+            ),
+        ):
+            self.assertTrue(await async_setup_entry(hass2, entry))
+            # Storage must be cleared immediately after restore on startup.
+            self.assertIsNone(
+                await Store(hass2, 1, "panasonic_papagz_ble.entry-restart").async_load()
+            )
+            coord2 = hass2.data["panasonic_papagz_ble"][entry.entry_id]
+            await coord2.initial_refresh_task
+
+            self.assertIs(PAPAGZIlluminationSwitch(coord2).is_on, True)
+            self.assertIs(PAPAGZSelfCleanSwitch(coord2).is_on, False)
+            self.assertIs(coord2.data.state.aux_heat, True)
+
+            # Turning back on into Heat carries the restored aux_heat=True latch (6C01=01)
+            await PAPAGZClimate(coord2).async_turn_on()
+            self.assertEqual(
+                run2_transport.writes[0][1],
+                bytes.fromhex("a00c03800001306c010101d0000141"),
+            )
+            self.assertIs(PAPAGZAuxHeatSwitch(coord2).is_on, True)
+
+            # Unload / reload saves retained state again for Run 3
+            self.assertTrue(await async_unload_entry(hass2, entry))
+
+        self.assertEqual(
+            await Store(hass2, 1, "panasonic_papagz_ble.entry-restart").async_load(),
+            {"illumination": True, "aux_heat": True, "self_clean": False},
+        )
+
+        # Run 3: live 21-prop A1 frame overrides restored values, and self_clean=True is never restored
+        self_clean_active = (
+            A1.replace(bytes.fromhex("80000130"), bytes.fromhex("80000131"))
+            .replace(bytes.fromhex("120103000000"), bytes.fromhex("120103000001"))
+            .replace(bytes.fromhex("c1010100"), bytes.fromhex("c1010101"))
+            .replace(bytes.fromhex("6c010101"), bytes.fromhex("6c010100"))
+        )
+        hass3 = make_hass()
+        with patch(
+            "custom_components.panasonic_papagz_ble.coordinator.PapagzClient",
+            side_effect=lambda **kwargs: PapagzClient(
+                **{
+                    **kwargs,
+                    "connector": lambda *_a, **_k: _resolved(
+                        DiscoveryGatt((B1, self_clean_active))
+                    ),
+                    "indication_timeout": 0.01,
+                    "ble_device": object(),
+                }
+            ),
+        ):
+            self.assertTrue(await async_setup_entry(hass3, entry))
+            coord3 = hass3.data["panasonic_papagz_ble"][entry.entry_id]
+            await coord3.initial_refresh_task
+            self.assertIs(PAPAGZIlluminationSwitch(coord3).is_on, False)
+            self.assertIs(coord3.data.state.aux_heat, False)
+            self.assertIs(PAPAGZSelfCleanSwitch(coord3).is_on, True)
+            await hass3.bus.async_fire_stop()
+
+        # self_clean=True must never be saved to restore on the next startup
+        self.assertEqual(
+            await Store(hass3, 1, "panasonic_papagz_ble.entry-restart").async_load(),
+            {"illumination": False, "aux_heat": False},
+        )
+
+    async def test_corrupt_storage_and_interrupted_startup_preserve_safety_and_continuity(
+        self,
+    ) -> None:
+        from custom_components.panasonic_papagz_ble.switch import (
+            PAPAGZIlluminationSwitch,
+            PAPAGZSelfCleanSwitch,
+        )
+        from homeassistant.helpers.storage import Store
+
+        class FakeConfigEntries:
+            async def async_forward_entry_setups(self, _entry, _platforms) -> None:
+                return None
+
+            async def async_unload_platforms(self, _entry, _platforms) -> bool:
+                return True
+
+        storage: dict[Any, Any] = {}
+        entry = SimpleNamespace(
+            entry_id="entry-corrupt",
+            unique_id="B812DAFA44CC_0900_CS-Y18KT10N",
+            data={"address": "address-one"},
+            options={},
+        )
+
+        def make_hass():
+            return SimpleNamespace(
+                data={},
+                config_entries=FakeConfigEntries(),
+                _fake_storage=storage,
+                async_create_task=lambda coroutine: asyncio.create_task(coroutine),
+            )
+
+        # 1. Corrupt non-dict storage is ignored and cleared without failing setup
+        hass_bad = make_hass()
+        await Store(hass_bad, 1, "panasonic_papagz_ble.entry-corrupt").async_save(
+            ["not", "a", "dict"]
+        )
+        with patch(
+            "custom_components.panasonic_papagz_ble.coordinator.PapagzClient",
+            side_effect=lambda **kwargs: PapagzClient(
+                **{
+                    **kwargs,
+                    "connector": lambda *_a, **_k: _resolved(
+                        DiscoveryGatt((B1, to_16_prop_a1(A1_OFF)))
+                    ),
+                    "indication_timeout": 0.01,
+                    "ble_device": object(),
+                }
+            ),
+        ):
+            self.assertTrue(await async_setup_entry(hass_bad, entry))
+            self.assertIsNone(
+                await Store(hass_bad, 1, "panasonic_papagz_ble.entry-corrupt").async_load()
+            )
+            coord_bad = hass_bad.data["panasonic_papagz_ble"][entry.entry_id]
+            await coord_bad.initial_refresh_task
+            self.assertIsNone(PAPAGZIlluminationSwitch(coord_bad).is_on)
+            self.assertTrue(await async_unload_entry(hass_bad, entry))
+
+        # 2. Tampered self_clean=True is ignored, while valid illumination=True survives
+        #    an unload before the first poll completes.
+        never_finishes = asyncio.Event()
+        hass_pre = make_hass()
+        await Store(hass_pre, 1, "panasonic_papagz_ble.entry-corrupt").async_save(
+            {"illumination": True, "self_clean": True, "aux_heat": "yes"}
+        )
+
+        class BlockedClient(PapagzClient):
+            async def async_read_snapshot(self, *, ble_device=None):
+                await never_finishes.wait()
+
+        with patch(
+            "custom_components.panasonic_papagz_ble.coordinator.PapagzClient",
+            side_effect=lambda **kwargs: BlockedClient(
+                **{**kwargs, "ble_device": object()}
+            ),
+        ):
+            self.assertTrue(await async_setup_entry(hass_pre, entry))
+            self.assertIsNone(
+                await Store(hass_pre, 1, "panasonic_papagz_ble.entry-corrupt").async_load()
+            )
+            self.assertTrue(await async_unload_entry(hass_pre, entry))
+
+        self.assertEqual(
+            await Store(hass_pre, 1, "panasonic_papagz_ble.entry-corrupt").async_load(),
+            {"illumination": True},
+        )
+
+        # Next boot after interrupted startup still gets illumination=True and self_clean=None
+        hass_next = make_hass()
+        with patch(
+            "custom_components.panasonic_papagz_ble.coordinator.PapagzClient",
+            side_effect=lambda **kwargs: PapagzClient(
+                **{
+                    **kwargs,
+                    "connector": lambda *_a, **_k: _resolved(
+                        DiscoveryGatt((B1, to_16_prop_a1(A1_OFF)))
+                    ),
+                    "indication_timeout": 0.01,
+                    "ble_device": object(),
+                }
+            ),
+        ):
+            self.assertTrue(await async_setup_entry(hass_next, entry))
+            coord_next = hass_next.data["panasonic_papagz_ble"][entry.entry_id]
+            await coord_next.initial_refresh_task
+            self.assertIs(PAPAGZIlluminationSwitch(coord_next).is_on, True)
+            self.assertIsNone(PAPAGZSelfCleanSwitch(coord_next).is_on)
+            self.assertTrue(await async_unload_entry(hass_next, entry))
+
+    async def test_coalesced_heat_power_on_with_explicit_aux_heat_succeeds_from_16_prop_off(
+        self,
+    ) -> None:
+        from custom_components.panasonic_papagz_ble.switch import PAPAGZAuxHeatSwitch
+
+        off_16 = to_16_prop_a1(A1_OFF)
+        on_aux_off_21 = A1.replace(
+            bytes.fromhex("6c010101"), bytes.fromhex("6c010100")
+        )
+        transport = ControlGatt(
+            initial_state=off_16,
+            confirmations=(on_aux_off_21,),
+            realistic_16_prop=True,
+        )
+        coordinator = PAPAGZCoordinator(
+            SimpleNamespace(),
+            "address-one",
+            command_coalesce_delay=0.01,
+            beep_on_command=False,
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(transport),
+                indication_timeout=0.01,
+            ),
+        )
+        await coordinator.async_refresh()
+        self.assertIsNone(coordinator.data.state.aux_heat)
+
+        await asyncio.gather(
+            PAPAGZClimate(coordinator).async_turn_on(),
+            PAPAGZAuxHeatSwitch(coordinator).async_turn_off(),
+        )
+        self.assertEqual(
+            transport.writes[0][1],
+            bytes.fromhex("a00802800001306c010100"),
+        )
+        self.assertIs(coordinator.data.state.power, True)
+        self.assertIs(PAPAGZAuxHeatSwitch(coordinator).is_on, False)
 
 
 if __name__ == "__main__":

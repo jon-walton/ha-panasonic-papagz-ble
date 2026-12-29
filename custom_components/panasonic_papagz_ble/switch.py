@@ -155,7 +155,12 @@ class PAPAGZSelfCleanSwitch(PAPAGZCoordinatorEntity, SwitchEntity):
 
         if self.coordinator.data is None:
             return None
-        return self.coordinator.data.state.self_clean
+        state = self.coordinator.data.state
+        if state.self_clean is not None:
+            return state.self_clean
+        if state.power:
+            return False
+        return None
 
     async def async_turn_on(self, **_kwargs: Any) -> None:
         """Start Internal Self-Clean and wait for matching A1 state."""

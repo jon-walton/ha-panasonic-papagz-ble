@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Expose the entry immediately, then read confirmed state in the background."""
 
-    from homeassistant.const import Platform
+    from homeassistant.const import EVENT_HOMEASSISTANT_STOP, Platform
 
     from .coordinator import PAPAGZCoordinator
 
@@ -47,6 +47,27 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         disconnect_cooldown=DEFAULT_DISCONNECT_COOLDOWN,
         command_setup_attempts=DEFAULT_COMMAND_SETUP_ATTEMPTS,
     )
+
+    restore = getattr(coordinator, "async_restore_optional_state", None)
+    if callable(restore):
+        await restore()
+
+    bus = getattr(hass, "bus", None)
+    async_listen_once = getattr(bus, "async_listen_once", None)
+    if callable(async_listen_once):
+
+        async def _async_save_on_stop(_event: Any) -> None:
+            clear_stop = getattr(coordinator, "clear_stop_unsubscriber", None)
+            if callable(clear_stop):
+                clear_stop()
+            shutdown = getattr(coordinator, "async_shutdown", None)
+            if callable(shutdown):
+                await shutdown()
+
+        unsub = async_listen_once(EVENT_HOMEASSISTANT_STOP, _async_save_on_stop)
+        register_stop = getattr(coordinator, "register_stop_unsubscriber", None)
+        if callable(register_stop):
+            register_stop(unsub)
 
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
     await hass.config_entries.async_forward_entry_setups(

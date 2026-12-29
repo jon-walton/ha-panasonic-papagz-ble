@@ -169,6 +169,8 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
         self._last_failure_reason: str | None = None
         self._pending_confirmation: CommandIntent | None = None
         self._latest_confirmed_snapshot: AirConditionerSnapshot | None = None
+        self._restored_optional_state: dict[str, bool] | None = None
+        self._stop_unsubscriber: Callable[[], None] | None = None
         self.initial_refresh_task: asyncio.Task[None] | None = None
         self._deferred_entity_unsubscribers: list[Callable[[], None]] = []
 
@@ -306,10 +308,15 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
         self._last_failure_reason = None
         previous_snapshot = self._latest_confirmed_snapshot or self.data
         previous_state = previous_snapshot.state if previous_snapshot else None
-        snapshot = replace(
-            snapshot,
-            state=snapshot.state.with_retained_optional_state(previous_state),
-        )
+        retained_state = snapshot.state.with_retained_optional_state(previous_state)
+        if self._restored_optional_state is not None:
+            retained_state = retained_state.with_restored_optional_state(
+                illumination=self._restored_optional_state.get("illumination"),
+                aux_heat=self._restored_optional_state.get("aux_heat"),
+                self_clean=self._restored_optional_state.get("self_clean"),
+            )
+            self._restored_optional_state = None
+        snapshot = replace(snapshot, state=retained_state)
         self._latest_confirmed_snapshot = snapshot
         self.identity = snapshot.identity
         self._log_novel_protocol_values(snapshot)
@@ -507,12 +514,107 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
             if not waiter.done():
                 waiter.cancel()
         self._rescan_task = None
+        await self.async_save_optional_state()
+        self._clear_stop_unsubscriber(call=True)
         for remove_listener in list(self._deferred_entity_unsubscribers):
             remove_listener()
         self._deferred_entity_unsubscribers.clear()
         close_client = getattr(self.client, "async_close", None)
         if callable(close_client):
             await close_client()
+
+    def _optional_state_store(self) -> Any | None:
+        if self._hass is None or self._config_entry is None:
+            return None
+        entry_id = getattr(self._config_entry, "entry_id", None)
+        if not entry_id:
+            return None
+        from homeassistant.helpers.storage import Store
+
+        return Store(self._hass, 1, f"{DOMAIN}.{entry_id}")
+
+    async def async_restore_optional_state(self) -> None:
+        """Load pre-restart optional state once and clear storage immediately."""
+
+        store = self._optional_state_store()
+        if store is None:
+            return
+        try:
+            raw = await store.async_load()
+        except Exception as exc:  # corrupted storage must never block setup
+            _LOGGER.warning(
+                "PAPAGZ %s failed loading persisted optional state: %s",
+                self.address,
+                exc,
+            )
+            raw = None
+        try:
+            await store.async_remove()
+        except Exception as exc:
+            _LOGGER.warning(
+                "PAPAGZ %s failed clearing persisted optional state: %s",
+                self.address,
+                exc,
+            )
+        if not isinstance(raw, dict):
+            return
+        restored: dict[str, bool] = {}
+        for key in ("illumination", "aux_heat"):
+            value = raw.get(key)
+            if isinstance(value, bool):
+                restored[key] = value
+        if raw.get("self_clean") is False:
+            restored["self_clean"] = False
+        if restored:
+            self._restored_optional_state = restored
+
+    async def async_save_optional_state(self) -> None:
+        """Persist confirmed or retained optional state for restart recovery."""
+
+        store = self._optional_state_store()
+        if store is None:
+            return
+        payload: dict[str, bool] = {}
+        snapshot = self._latest_confirmed_snapshot or self.data
+        if snapshot is not None:
+            state = snapshot.state
+            if state.illumination is not None:
+                payload["illumination"] = state.illumination
+            if state.aux_heat is not None:
+                payload["aux_heat"] = state.aux_heat
+            if state.self_clean is False or state.power is True:
+                payload["self_clean"] = False
+        elif self._restored_optional_state is not None:
+            payload = dict(self._restored_optional_state)
+        if not payload:
+            return
+        try:
+            await store.async_save(payload)
+        except Exception as exc:
+            _LOGGER.warning(
+                "PAPAGZ %s failed saving optional state before shutdown: %s",
+                self.address,
+                exc,
+            )
+
+    def register_stop_unsubscriber(self, unsubscriber: Callable[[], None]) -> None:
+        """Track the Home Assistant stop listener so unload removes it cleanly."""
+
+        self._stop_unsubscriber = unsubscriber
+
+    def _clear_stop_unsubscriber(self, *, call: bool) -> None:
+        unsubscriber = self._stop_unsubscriber
+        self._stop_unsubscriber = None
+        if call and unsubscriber is not None:
+            try:
+                unsubscriber()
+            except ValueError:
+                pass
+
+    def clear_stop_unsubscriber(self) -> None:
+        """Forget the one-shot stop listener after it has fired."""
+
+        self._clear_stop_unsubscriber(call=False)
 
     def register_deferred_listener(
         self, remove_listener: Callable[[], None]

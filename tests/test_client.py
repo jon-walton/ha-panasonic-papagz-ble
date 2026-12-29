@@ -995,6 +995,32 @@ class PapagzClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("A10000", message)
         self.assertTrue(any("A10000" in entry for entry in logs.output))
 
+    async def test_default_teardown_timeout_allows_multi_second_disconnect(
+        self,
+    ) -> None:
+        class SlowDisconnectGatt(FakeGattTransport):
+            def __init__(self) -> None:
+                super().__init__(frames=(B1, A1))
+                self.disconnect_completed = False
+
+            async def disconnect(self) -> None:
+                await asyncio.sleep(1.1)
+                self.disconnect_completed = True
+                await super().disconnect()
+
+        transport = SlowDisconnectGatt()
+        client = PapagzClient(
+            address="route-address",
+            ble_device=object(),
+            connector=lambda *_args, **_kwargs: _resolved(transport),
+            indication_timeout=0.05,
+        )
+
+        snapshot = await client.async_read_snapshot()
+
+        self.assertEqual(snapshot.state.target_temperature, 19.0)
+        self.assertTrue(transport.disconnect_completed)
+
 
 async def _resolved(value):
     return value

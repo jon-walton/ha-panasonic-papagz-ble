@@ -153,7 +153,7 @@ class PapagzClient:
         expected_identity: Identity | None = None,
         connect_timeout: float = 15.0,
         gatt_operation_timeout: float | None = None,
-        teardown_timeout: float = 1.0,
+        teardown_timeout: float = 5.0,
         indication_timeout: float = 5.0,
         command_setup_attempts: int = 2,
         session_linger_seconds: float = 0.0,
