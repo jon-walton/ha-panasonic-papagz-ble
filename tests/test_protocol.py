@@ -117,6 +117,17 @@ class CapabilityTests(unittest.TestCase):
         self.assertEqual(capabilities.temperature_step, 0.5)
         self.assertEqual(capabilities.decode_temperature(38), 19.0)
 
+    def test_supports_sleep_from_either_sleep_capability_bit(self) -> None:
+        primary_only = decode_capabilities("0,83,228,46,0,0")
+        alt_only = decode_capabilities("0,83,16,46,0,0")
+        neither = decode_capabilities("0,83,196,46,0,0")
+
+        self.assertTrue(primary_only.supports_sleep)
+        self.assertTrue(alt_only.supports_sleep)
+        self.assertFalse(neither.supports_sleep)
+        self.assertIn(PresetMode.SLEEP, alt_only.preset_modes)
+        self.assertNotIn(PresetMode.SLEEP, neither.preset_modes)
+
 
 class ConfirmedStateTests(unittest.TestCase):
     def test_decodes_golden_a1_confirmed_state(self) -> None:
