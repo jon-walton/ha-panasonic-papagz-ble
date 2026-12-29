@@ -1163,6 +1163,7 @@ def _encode_resolved_command(
     confirmed_nanoe: bool | None = None,
     confirmed_alone_nanoe: bool | None = None,
     confirmed_aux_heat: bool | None = None,
+    confirmed_moist_cool: bool | None = None,
     beep: bool = False,
 ) -> PlannedCommand:
     properties: list[bytes] = []
@@ -1182,6 +1183,7 @@ def _encode_resolved_command(
         expected_nanoe = confirmed_nanoe
     expected_power = intent.power
     expected_aux_heat = intent.aux_heat
+    expected_preset = intent.preset
 
     if ctx.nanoe_only:
         if confirmed_mode is None or confirmed_power is None:
@@ -1334,6 +1336,11 @@ def _encode_resolved_command(
                 properties.append(
                     _tlv(0x6C01, b"\x01" if confirmed_aux_heat else b"\x00")
                 )
+            if confirmed_moist_cool and ctx.parsed_mode != HvacMode.COOL:
+                # Live hardware leaves 6E01=01 active when switching directly
+                # from Moist Cool to Heat without an explicit clear (#26).
+                _set_tlv(properties, 0x6E01, b"\x00")
+                expected_preset = PresetMode.NONE
             properties.append(_tlv(0xC401, b"\x00"))
 
         if (
@@ -1473,7 +1480,7 @@ def _encode_resolved_command(
             fan=expected_fan,
             vertical_vane=intent.vertical_vane,
             horizontal_vane=intent.horizontal_vane,
-            preset=intent.preset,
+            preset=expected_preset,
             nanoe=expected_nanoe,
             alone_nanoe=expected_alone_nanoe,
             illumination=expected_illumination,
@@ -1492,6 +1499,7 @@ def encode_command(
     confirmed_nanoe: bool | None = None,
     confirmed_alone_nanoe: bool | None = None,
     confirmed_aux_heat: bool | None = None,
+    confirmed_moist_cool: bool | None = None,
     beep: bool = False,
 ) -> bytes:
     """Encode one cohesive intent as a complete ``0xA0`` command frame.
@@ -1518,6 +1526,7 @@ def encode_command(
         confirmed_nanoe=confirmed_nanoe,
         confirmed_alone_nanoe=confirmed_alone_nanoe,
         confirmed_aux_heat=confirmed_aux_heat,
+        confirmed_moist_cool=confirmed_moist_cool,
         beep=beep,
     ).frame
 
@@ -1597,6 +1606,7 @@ def plan_command(
         confirmed_nanoe=confirmed_state.nanoe,
         confirmed_alone_nanoe=confirmed_state.alone_nanoe,
         confirmed_aux_heat=confirmed_state.aux_heat,
+        confirmed_moist_cool=confirmed_state.moist_cool,
         beep=beep,
     )
 

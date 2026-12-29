@@ -137,3 +137,19 @@ A command whose full pre-write `A1` already exactly matches the requested state 
 `ERRORCODE` (`8400`) stores the error category and digits as ASCII bytes: for example, prefix `48` with digits `31 31` decodes to `H11`, while `46 39 39` decodes to `F99` (not the doubled hexadecimal text `H3131` or `F3939`).
 
 **Hardware verification**: The effectiveness of omitting the `D000 01 41` buzzer suffix, and any discrepancy between raw `B300` readback and the physical display after a live command, remain outside routine automated coverage. The standalone probe is read-only by default. Its write path requires `--allow-live-write`, an exact `DevID`, the original setpoint, and the original power state; rechecks those values on a fresh connection; performs one write only; and stops for a physical-display check. If the original air conditioner was off, its recorded restoration plan has two separately invoked commands: restore the setpoint, then restore power off. See `docs/local-development.md` before any live use.
+
+**Hardware-observed preset conflict and exit matrix (`CS-Y18KT10N`, Game Room unit, issue #26):**
+
+- **Normal ↔ Powerful (`6F01`)**:
+  - In Cool: `6F01=01`, `6C01=00`, `6D01=00`, `6E01=00`, fan/target/illumination preserved. Exiting via `none` (`6F01=00`) preserves mode/fan/target/illumination.
+  - In Heat: the compound command sets `6F01=01` and `6C01=01` (Auxiliary Heat ON). Exiting via `none` clears `6F01=00` and preserves mode/fan/target/illumination, while `6C01` is omitted in `A1` and Auxiliary Heat remains ON.
+  - Switching HVAC mode (`cool -> heat`, `heat -> cool`, `cool -> fan_only`) or powering off (`8000=31`) without an explicit `6F01=00` clear causes the firmware to clear `6F01=00` itself (and `6C01=00` when leaving Heat for Cool).
+- **Normal ↔ Comfort Cool (`6E01`)**:
+  - In Cool: `6E01=01`, `6F01=00`, `6D01=00`, `6C01=00`, fan/target/illumination preserved. Exiting via `none` clears `6E01=00`.
+  - Switching to Dry (`B000=44`) or powering off (`8000=31`) causes the firmware to clear `6E01=00` itself.
+  - **Discrepancy:** Switching directly from Comfort Cool (`6E01=01`) to Heat (`B000=43`) without an explicit `6E01=00` clear leaves `6E01=01` active in `A1` while `B000=43`. `plan_command` therefore explicitly emits `6E01=00` and expects `preset=none` when leaving `moist_cool` for a non-Cool mode.
+- **Normal ↔ Sleep (`6D01`)**:
+  - Entering Sleep sets `6D01=01`, `A000=31` (quiet), and `C101=01` (panel dim/off), while preserving mode, target, and `6C01`.
+  - Exiting Sleep via `none`, Powerful, or a mode change (`heat -> cool`, `cool -> fan_only`) clears `6D01=00` and automatically restores `C101=00` (panel lit/on) in `A1`, while `A000` remains `31` (quiet).
+  - Powering off (`8000=31`) while in Sleep leaves `6D01=01` and `C101=01` in `A1`; a subsequent power-on (`8000=30`) clears `6D01=00`.
+- **Direct preset-to-preset transitions**: Using the compound clears (`6F01`/`6E01`/`6D01`), `boost -> moist_cool`, `moist_cool -> sleep`, `sleep -> boost`, and `boost (heat) -> sleep` all confirmed cleanly with no sequence producing multiple simultaneous active preset bits.

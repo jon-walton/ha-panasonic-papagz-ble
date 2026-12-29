@@ -1,3 +1,4 @@
+from dataclasses import replace
 import unittest
 
 from custom_components.panasonic_papagz_ble.protocol import (
@@ -879,6 +880,25 @@ class CommandPlanningTests(unittest.TestCase):
             CommandIntent(power=True, mode=HvacMode.HEAT).describe_mismatches(state),
             [],
         )
+
+    def test_moist_cool_to_heat_clears_6e01_and_expects_none(self) -> None:
+        caps = decode_capabilities("0,83,228,46,0,0")
+        moist_cool_state = replace(
+            self._golden_state(power=True, mode=HvacMode.COOL, aux_heat=False),
+            moist_cool=True,
+        )
+        planned = plan_command(
+            CommandIntent(mode=HvacMode.HEAT),
+            confirmed_state=moist_cool_state,
+            capabilities=caps,
+            beep=False,
+        )
+        self.assertEqual(
+            planned.frame.hex(),
+            "a01806b300011380000130b00001436c0101006e010100c4010100",
+        )
+        self.assertEqual(planned.expected.mode, HvacMode.HEAT)
+        self.assertEqual(planned.expected.preset, PresetMode.NONE)
 
 
 if __name__ == "__main__":
