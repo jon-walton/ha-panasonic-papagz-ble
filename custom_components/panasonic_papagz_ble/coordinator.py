@@ -77,6 +77,16 @@ def _intent_details(intent: CommandIntent) -> dict[str, Any]:
         details["illumination"] = intent.illumination
     if intent.aux_heat is not None:
         details["aux_heat"] = intent.aux_heat
+    if intent.self_clean is not None:
+        details["self_clean"] = intent.self_clean
+    if intent.timer_on_enabled is not None:
+        details["timer_on_enabled"] = intent.timer_on_enabled
+    if intent.timer_on_minutes is not None:
+        details["timer_on_minutes"] = intent.timer_on_minutes
+    if intent.timer_off_enabled is not None:
+        details["timer_off_enabled"] = intent.timer_off_enabled
+    if intent.timer_off_minutes is not None:
+        details["timer_off_minutes"] = intent.timer_off_minutes
     return details
 
 

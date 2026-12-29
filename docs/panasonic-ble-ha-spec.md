@@ -325,11 +325,12 @@ Create switches dynamically from the decoded `0xB008` capability flags:
 - `Auxiliary Heat` (`X3[5] == "1"`): reads/writes `6C01`; disable or reject when `RUN_MODE != HEAT`.
 - `Internal Self-Clean` (`X2[5] == "1"`): reads/writes 3-byte `1201` (`000001` / `000000`).
 - `Panel Illumination` (`X3[2] == "1"`): reads/writes `C101` (or `1401` if `X3[0] == "1"`).
-- `Sterilization` (`X3[4] == "1"`): reads/writes `6B01`.
+- `Power-on timer` / `Power-off timer` (`X3[6] == "1"`): reads/writes 3-byte `C801` / `C901` (`<enable:1><minutes_uint16_be:2>`), paired with `number` duration entities (`1..1440` minutes).
 
 #### Diagnostic Entities
 
 - `binary_sensor` (`EntityCategory.DIAGNOSTIC`, `BinarySensorDeviceClass.PROBLEM`): Fault active (`8800 == 0x41` or decoded `8400 != "0000"`).
+- `binary_sensor` (`EntityCategory.DIAGNOSTIC`, `BinarySensorDeviceClass.PROBLEM`): Run forbidden (`8400` byte 9 `!= 0`).
 - `sensor` (`EntityCategory.DIAGNOSTIC`): Fault code string from `8400` (`"OK"` or `"H11"`, etc.).
 - `sensor` (`SensorDeviceClass.HUMIDITY`): `7A01`, only exposed if present and `!= 255`.
 

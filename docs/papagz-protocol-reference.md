@@ -166,3 +166,10 @@ A command whose full pre-write `A1` already exactly matches the requested state 
 - **Explicit cancellation (`a00a02120103000000d0000141`)**: Immediately clears `1201` to `000000` in post-write and reconnect `A1`, beeps, turns off the cleaning light, and leaves `8000=31` (`power=False`).
 - **Automatic completion**: Turns off silently (no beep), turns off the cleaning light, clears `1201` to `000000` in `A1`, and leaves `8000=31` (`power=False`).
 - **Entity conclusion**: `1201` has a verified read/write/cancel/completion lifecycle on `CS-Y18KT10N` and is suitable for a capability-gated `switch` entity (`X2[5]` / `supports_self_clean`).
+
+**Hardware-verified relative timers (`C801` / `C901`) (`CS-Y18KT10N`, `X3[6:8]="10"`):**
+
+- **Wire format**: 3 bytes `<enable:1> <minutes_uint16_be:2>` (`0x01` = enabled, `0x00` = disabled; e.g., `01003c` = enabled, 60 minutes; `000168` = disabled, 360 minutes).
+- **No clock sync required**: Accepted without `0xC501`, reflected immediately in `0xA1`, and persisted across reconnects.
+- **Disabling**: Writing `0x00` in byte 0 clears the enable byte to `0x00` while ignoring the minutes bytes in the disable write and preserving the unit's previously stored minutes.
+- **Natural firing**: When `0xC901 = 010001` (1 minute) fires, power transitions to OFF (`0x8000=31`) and `0xA1` reports `0xC801`/`0xC901` as `000168` while OFF; upon powering back ON (`0x8000=30`), `0xC901` reports `000001` (disabled, retaining the last active duration).

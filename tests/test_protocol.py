@@ -50,6 +50,7 @@ class CapabilityTests(unittest.TestCase):
         self.assertTrue(capabilities.supports_illumination)
         self.assertTrue(capabilities.supports_sterilization)
         self.assertTrue(capabilities.supports_aux_heat)
+        self.assertTrue(capabilities.supports_relative_timer)
         self.assertFalse(capabilities.supports_fresh_air)
         self.assertEqual(
             capabilities.fan_modes,
@@ -155,6 +156,10 @@ class ConfirmedStateTests(unittest.TestCase):
         self.assertFalse(state.fault_active)
         self.assertEqual(state.error_code, "0000")
         self.assertEqual(state.run_forbidden, 0)
+        self.assertFalse(state.timer_on_enabled)
+        self.assertEqual(state.timer_on_minutes, 360)
+        self.assertFalse(state.timer_off_enabled)
+        self.assertEqual(state.timer_off_minutes, 360)
         self.assertIsNone(state.humidity)
         self.assertNotIn(0x7A01, state.unknown_properties)
 
@@ -1013,6 +1018,127 @@ class CommandPlanningTests(unittest.TestCase):
             plan_command(
                 CommandIntent(self_clean=True),
                 confirmed_state=on_state,
+                capabilities=unsupported_caps,
+                beep=True,
+            )
+
+    def test_relative_timer_encoding_decoding_and_capability_gating(self) -> None:
+        caps = decode_capabilities("0,83,228,46,0,0")
+        unsupported_caps = decode_capabilities("0,83,228,44,0,0")
+        self.assertTrue(caps.supports_relative_timer)
+        self.assertFalse(unsupported_caps.supports_relative_timer)
+
+        base_frame = bytes.fromhex(
+            "a17715"
+            "8000013084000a2a00000b01000000000088000142a0000141b0000143"
+            "b30001130d0101431201030000006b0101006c0101006d0101006e010100"
+            "6f0101007f011443532d3234000053e42e0000000a000000000000c0010100"
+            "c1010100c4010100c80103000168c90103000168f201022000f4010141"
+        )
+        base_state = decode_confirmed_state(base_frame)
+        self.assertFalse(base_state.timer_on_enabled)
+        self.assertEqual(base_state.timer_on_minutes, 360)
+        self.assertFalse(base_state.timer_off_enabled)
+        self.assertEqual(base_state.timer_off_minutes, 360)
+
+        enable_on_beep = plan_command(
+            CommandIntent(timer_on_enabled=True),
+            confirmed_state=base_state,
+            capabilities=caps,
+            beep=True,
+        )
+        self.assertEqual(enable_on_beep.frame.hex(), "a00a02c80103010168d0000141")
+        self.assertEqual(enable_on_beep.expected.power, True)
+        self.assertEqual(enable_on_beep.expected.timer_on_enabled, True)
+        self.assertEqual(enable_on_beep.expected.timer_on_minutes, 360)
+        self.assertEqual(enable_on_beep.readback_epcs, frozenset({0xC801}))
+
+        set_off_60_silent = plan_command(
+            CommandIntent(timer_off_minutes=60),
+            confirmed_state=base_state,
+            capabilities=caps,
+            beep=False,
+        )
+        self.assertEqual(set_off_60_silent.frame.hex(), "a00601c9010301003c")
+        self.assertEqual(set_off_60_silent.expected.power, True)
+        self.assertEqual(set_off_60_silent.expected.timer_off_enabled, True)
+        self.assertEqual(set_off_60_silent.expected.timer_off_minutes, 60)
+        self.assertEqual(set_off_60_silent.readback_epcs, frozenset({0xC901}))
+
+        enabled_frame = bytes.fromhex(
+            "a17715"
+            "8000013084000a2a00000b01000000000088000142a0000141b0000143"
+            "b30001130d0101431201030000006b0101006c0101016d0101006e010100"
+            "6f0101007f011443532d3234000053e42e0000000a000000000000c0010100"
+            "c1010100c4010100c8010301003cc90103010001f201022000f4010141"
+        )
+        enabled_state = decode_confirmed_state(enabled_frame)
+        self.assertTrue(enabled_state.timer_on_enabled)
+        self.assertEqual(enabled_state.timer_on_minutes, 60)
+        self.assertTrue(enabled_state.timer_off_enabled)
+        self.assertEqual(enabled_state.timer_off_minutes, 1)
+
+        disable_off_beep = plan_command(
+            CommandIntent(timer_off_enabled=False),
+            confirmed_state=enabled_state,
+            capabilities=caps,
+            beep=True,
+        )
+        self.assertEqual(disable_off_beep.frame.hex(), "a00a02c90103000001d0000141")
+        self.assertEqual(disable_off_beep.expected.timer_off_enabled, False)
+        self.assertIsNone(disable_off_beep.expected.timer_off_minutes)
+        # Hardware preserves its stored minutes even if the disable write had different bytes
+        retained_after_disable = enabled_frame.replace(
+            bytes.fromhex("c90103010001"), bytes.fromhex("c90103000168")
+        )
+        self.assertTrue(
+            disable_off_beep.expected.matches(
+                decode_confirmed_state(retained_after_disable)
+            )
+        )
+
+        # Sparse A1 omitting 0xC801/0xC901 retains prior timer state
+        omitted_payload = bytes.fromhex(
+            "80000130b0000143b3000113a0000141f40101410d010143"
+            "6f0101006e0101006d010100"
+        )
+        omitted = bytes((0xA1, len(omitted_payload), 9)) + omitted_payload
+        retained = decode_confirmed_state(omitted).with_retained_optional_state(
+            enabled_state
+        )
+        self.assertTrue(retained.timer_on_enabled)
+        self.assertEqual(retained.timer_on_minutes, 60)
+        self.assertTrue(retained.timer_off_enabled)
+        self.assertEqual(retained.timer_off_minutes, 1)
+
+        # Malformed length
+        bad_timer = enabled_frame.replace(
+            bytes.fromhex("c8010301003c"), bytes.fromhex("c80102013c")
+        )
+        bad_timer = bytes((0xA1, bad_timer[1] - 1, bad_timer[2])) + bad_timer[3:]
+        with self.assertRaises(MalformedFrameError):
+            decode_confirmed_state(bad_timer)
+
+        # Validation & capability errors
+        for invalid_intent in (
+            CommandIntent(timer_on_minutes=0),
+            CommandIntent(timer_on_minutes=1441),
+            CommandIntent(timer_on_minutes=15.5),
+            CommandIntent(timer_on_minutes=True),
+            CommandIntent(timer_off_enabled=False, timer_off_minutes=30),
+        ):
+            with self.assertRaises(ProtocolError):
+                plan_command(
+                    invalid_intent,
+                    confirmed_state=base_state,
+                    capabilities=caps,
+                    beep=True,
+                )
+
+        with self.assertRaises(ProtocolError):
+            plan_command(
+                CommandIntent(timer_on_enabled=True),
+                confirmed_state=base_state,
                 capabilities=unsupported_caps,
                 beep=True,
             )

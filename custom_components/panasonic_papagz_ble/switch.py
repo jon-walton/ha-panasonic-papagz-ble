@@ -30,6 +30,9 @@ async def async_setup_entry(hass: Any, entry: Any, async_add_entities: Any) -> N
             entities.append(PAPAGZAuxHeatSwitch(coordinator))
         if capabilities.supports_self_clean:
             entities.append(PAPAGZSelfCleanSwitch(coordinator))
+        if capabilities.supports_relative_timer:
+            entities.append(PAPAGZTimerOnSwitch(coordinator))
+            entities.append(PAPAGZTimerOffSwitch(coordinator))
         return entities
 
     add_entities_once_when_ready(
@@ -163,3 +166,57 @@ class PAPAGZSelfCleanSwitch(PAPAGZCoordinatorEntity, SwitchEntity):
         """Cancel Internal Self-Clean and wait for matching A1 state."""
 
         await self._async_write_command(CommandIntent(self_clean=False))
+
+
+class PAPAGZTimerOnSwitch(PAPAGZCoordinatorEntity, SwitchEntity):
+    """Expose relative power-on timer (0xC801) enable state."""
+
+    _attr_translation_key = "timer_on"
+
+    def __init__(self, coordinator: PAPAGZCoordinator) -> None:
+        super().__init__(coordinator, "timer_on")
+
+    @property
+    def is_on(self) -> bool | None:
+        """Return confirmation-only power-on timer enable state."""
+
+        if self.coordinator.data is None:
+            return None
+        return self.coordinator.data.state.timer_on_enabled
+
+    async def async_turn_on(self, **_kwargs: Any) -> None:
+        """Enable the relative power-on timer using its confirmed duration."""
+
+        await self._async_write_command(CommandIntent(timer_on_enabled=True))
+
+    async def async_turn_off(self, **_kwargs: Any) -> None:
+        """Disable the relative power-on timer."""
+
+        await self._async_write_command(CommandIntent(timer_on_enabled=False))
+
+
+class PAPAGZTimerOffSwitch(PAPAGZCoordinatorEntity, SwitchEntity):
+    """Expose relative power-off timer (0xC901) enable state."""
+
+    _attr_translation_key = "timer_off"
+
+    def __init__(self, coordinator: PAPAGZCoordinator) -> None:
+        super().__init__(coordinator, "timer_off")
+
+    @property
+    def is_on(self) -> bool | None:
+        """Return confirmation-only power-off timer enable state."""
+
+        if self.coordinator.data is None:
+            return None
+        return self.coordinator.data.state.timer_off_enabled
+
+    async def async_turn_on(self, **_kwargs: Any) -> None:
+        """Enable the relative power-off timer using its confirmed duration."""
+
+        await self._async_write_command(CommandIntent(timer_off_enabled=True))
+
+    async def async_turn_off(self, **_kwargs: Any) -> None:
+        """Disable the relative power-off timer."""
+
+        await self._async_write_command(CommandIntent(timer_off_enabled=False))

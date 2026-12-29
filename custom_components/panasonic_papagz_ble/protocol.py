@@ -114,6 +114,10 @@ class CommandIntent:
     illumination: bool | None = None
     aux_heat: bool | None = None
     self_clean: bool | None = None
+    timer_on_enabled: bool | None = None
+    timer_on_minutes: int | float | None = None
+    timer_off_enabled: bool | None = None
+    timer_off_minutes: int | float | None = None
 
     def merged(
         self,
@@ -131,6 +135,10 @@ class CommandIntent:
         illumination: bool | None = None,
         aux_heat: bool | None = None,
         self_clean: bool | None = None,
+        timer_on_enabled: bool | None = None,
+        timer_on_minutes: int | float | None = None,
+        timer_off_enabled: bool | None = None,
+        timer_off_minutes: int | float | None = None,
     ) -> CommandIntent:
         """Apply later intent, allowing off to supersede active fields."""
 
@@ -161,6 +169,78 @@ class CommandIntent:
             )
             aux_heat = other.aux_heat if aux_heat is None else aux_heat
             self_clean = other.self_clean if self_clean is None else self_clean
+            timer_on_enabled = (
+                other.timer_on_enabled
+                if timer_on_enabled is None
+                else timer_on_enabled
+            )
+            timer_on_minutes = (
+                other.timer_on_minutes
+                if timer_on_minutes is None
+                else timer_on_minutes
+            )
+            timer_off_enabled = (
+                other.timer_off_enabled
+                if timer_off_enabled is None
+                else timer_off_enabled
+            )
+            timer_off_minutes = (
+                other.timer_off_minutes
+                if timer_off_minutes is None
+                else timer_off_minutes
+            )
+
+        if timer_on_enabled is False and (
+            other is not None
+            and other.timer_on_enabled is False
+            and other.timer_on_minutes is None
+        ):
+            next_timer_on_enabled: bool | None = False
+            next_timer_on_minutes: int | float | None = None
+        elif (
+            other is not None
+            and other.timer_on_minutes is not None
+            and other.timer_on_enabled is None
+        ):
+            next_timer_on_enabled = True
+            next_timer_on_minutes = timer_on_minutes
+        else:
+            next_timer_on_enabled = (
+                timer_on_enabled
+                if timer_on_enabled is not None
+                else self.timer_on_enabled
+            )
+            next_timer_on_minutes = (
+                timer_on_minutes
+                if timer_on_minutes is not None
+                else self.timer_on_minutes
+            )
+
+        if timer_off_enabled is False and (
+            other is not None
+            and other.timer_off_enabled is False
+            and other.timer_off_minutes is None
+        ):
+            next_timer_off_enabled: bool | None = False
+            next_timer_off_minutes: int | float | None = None
+        elif (
+            other is not None
+            and other.timer_off_minutes is not None
+            and other.timer_off_enabled is None
+        ):
+            next_timer_off_enabled = True
+            next_timer_off_minutes = timer_off_minutes
+        else:
+            next_timer_off_enabled = (
+                timer_off_enabled
+                if timer_off_enabled is not None
+                else self.timer_off_enabled
+            )
+            next_timer_off_minutes = (
+                timer_off_minutes
+                if timer_off_minutes is not None
+                else self.timer_off_minutes
+            )
 
         if power is False:
             return CommandIntent(
@@ -180,6 +260,10 @@ class CommandIntent:
                 ),
                 aux_heat=aux_heat,
                 self_clean=self_clean,
+                timer_on_enabled=next_timer_on_enabled,
+                timer_on_minutes=next_timer_on_minutes,
+                timer_off_enabled=next_timer_off_enabled,
+                timer_off_minutes=next_timer_off_minutes,
             )
         active_fields = (
             mode is not None
@@ -194,6 +278,10 @@ class CommandIntent:
                     illumination if illumination is not None else self.illumination
                 ),
                 self_clean=True,
+                timer_on_enabled=next_timer_on_enabled,
+                timer_on_minutes=next_timer_on_minutes,
+                timer_off_enabled=next_timer_off_enabled,
+                timer_off_minutes=next_timer_off_minutes,
             )
         next_power = (
             True
@@ -240,6 +328,10 @@ class CommandIntent:
             ),
             aux_heat=aux_heat if aux_heat is not None else self.aux_heat,
             self_clean=next_self_clean,
+            timer_on_enabled=next_timer_on_enabled,
+            timer_on_minutes=next_timer_on_minutes,
+            timer_off_enabled=next_timer_off_enabled,
+            timer_off_minutes=next_timer_off_minutes,
         )
 
     def describe_mismatches(
@@ -316,6 +408,42 @@ class CommandIntent:
             mismatches.append(
                 f"self_clean (expected={self.self_clean}, got={state.self_clean})"
             )
+        if (
+            self.timer_on_enabled is not None
+            and not (0xC801 not in state.properties and 0xC801 in allow_omitted_epcs)
+            and state.timer_on_enabled != self.timer_on_enabled
+        ):
+            mismatches.append(
+                f"timer_on_enabled (expected={self.timer_on_enabled}, "
+                f"got={state.timer_on_enabled})"
+            )
+        if (
+            self.timer_on_minutes is not None
+            and not (0xC801 not in state.properties and 0xC801 in allow_omitted_epcs)
+            and state.timer_on_minutes != int(self.timer_on_minutes)
+        ):
+            mismatches.append(
+                f"timer_on_minutes (expected={int(self.timer_on_minutes)}, "
+                f"got={state.timer_on_minutes})"
+            )
+        if (
+            self.timer_off_enabled is not None
+            and not (0xC901 not in state.properties and 0xC901 in allow_omitted_epcs)
+            and state.timer_off_enabled != self.timer_off_enabled
+        ):
+            mismatches.append(
+                f"timer_off_enabled (expected={self.timer_off_enabled}, "
+                f"got={state.timer_off_enabled})"
+            )
+        if (
+            self.timer_off_minutes is not None
+            and not (0xC901 not in state.properties and 0xC901 in allow_omitted_epcs)
+            and state.timer_off_minutes != int(self.timer_off_minutes)
+        ):
+            mismatches.append(
+                f"timer_off_minutes (expected={int(self.timer_off_minutes)}, "
+                f"got={state.timer_off_minutes})"
+            )
         return mismatches
 
     def matches(
@@ -359,6 +487,7 @@ class Capabilities:
     supports_illumination: bool
     supports_sterilization: bool
     supports_aux_heat: bool
+    supports_relative_timer: bool
 
     @property
     def fan_modes(self) -> tuple[FanMode, ...]:
@@ -471,6 +600,10 @@ class ConfirmedState:
     illumination: bool | None
     aux_heat: bool | None
     self_clean: bool | None = None
+    timer_on_enabled: bool | None = None
+    timer_on_minutes: int | None = None
+    timer_off_enabled: bool | None = None
+    timer_off_minutes: int | None = None
     fault_active: bool | None = None
     error_code: str | None = None
     run_forbidden: int | None = None
@@ -536,6 +669,26 @@ class ConfirmedState:
                 previous.self_clean
                 if 0x1201 not in self.properties
                 else self.self_clean
+            ),
+            timer_on_enabled=(
+                previous.timer_on_enabled
+                if 0xC801 not in self.properties
+                else self.timer_on_enabled
+            ),
+            timer_on_minutes=(
+                previous.timer_on_minutes
+                if 0xC801 not in self.properties
+                else self.timer_on_minutes
+            ),
+            timer_off_enabled=(
+                previous.timer_off_enabled
+                if 0xC901 not in self.properties
+                else self.timer_off_enabled
+            ),
+            timer_off_minutes=(
+                previous.timer_off_minutes
+                if 0xC901 not in self.properties
+                else self.timer_off_minutes
             ),
             fault_active=(
                 previous.fault_active
@@ -625,6 +778,7 @@ def decode_capabilities(payload: str | bytes | bytearray | memoryview) -> Capabi
         supports_illumination=b3[2] == "1",
         supports_sterilization=b3[4] == "1",
         supports_aux_heat=b3[5] == "1",
+        supports_relative_timer=b3[6] == "1",
     )
 
 
@@ -863,6 +1017,21 @@ def _decode_humidity(properties: dict[int, bytes]) -> int | None:
     return raw
 
 
+def _decode_relative_timer(
+    properties: dict[int, bytes], epc: int, *, label: str
+) -> tuple[bool | None, int | None]:
+    value = properties.get(epc)
+    if value is None:
+        return None, None
+    if len(value) != 3:
+        raise MalformedFrameError(
+            f"{label} property 0x{epc:04X} must be 3 bytes, got {len(value)}"
+        )
+    enabled = value[0] == 1 if value[0] in (0, 1) else None
+    minutes = int.from_bytes(value[1:3], "big")
+    return enabled, minutes
+
+
 def decode_confirmed_state(frame: bytes | bytearray | memoryview) -> ConfirmedState:
     """Decode a complete confirmed-state (``0xA1``) indication."""
 
@@ -907,6 +1076,12 @@ def decode_confirmed_state(frame: bytes | bytearray | memoryview) -> ConfirmedSt
             _HORIZONTAL_VANE, horizontal_raw, "horizontal-vane", 0x0D01
         )
     fault_active, error_code, run_forbidden = _decode_diagnostics(properties)
+    timer_on_enabled, timer_on_minutes = _decode_relative_timer(
+        properties, 0xC801, label="power-on timer"
+    )
+    timer_off_enabled, timer_off_minutes = _decode_relative_timer(
+        properties, 0xC901, label="power-off timer"
+    )
     if missing:
         raise IncompleteStateError(
             "A1 confirmed-state fragment is missing required properties: "
@@ -943,6 +1118,10 @@ def decode_confirmed_state(frame: bytes | bytearray | memoryview) -> ConfirmedSt
         self_clean=_decode_boolean_property(
             properties, 0x1201, label="self-clean", on_bytes=b"\x00\x00\x01"
         ),
+        timer_on_enabled=timer_on_enabled,
+        timer_on_minutes=timer_on_minutes,
+        timer_off_enabled=timer_off_enabled,
+        timer_off_minutes=timer_off_minutes,
         fault_active=fault_active,
         error_code=error_code,
         run_forbidden=run_forbidden,
@@ -1120,6 +1299,10 @@ def _resolve_command(
         or intent.illumination is not None
         or intent.aux_heat is not None
         or intent.self_clean is not None
+        or intent.timer_on_enabled is not None
+        or intent.timer_on_minutes is not None
+        or intent.timer_off_enabled is not None
+        or intent.timer_off_minutes is not None
     )
     power = intent.power
     if power is None and active_power_intent:
@@ -1194,6 +1377,35 @@ def _resolve_command(
     )
 
 
+def _plan_relative_timer(
+    enabled: bool | None,
+    minutes: int | float | None,
+    *,
+    confirmed_minutes: int | None,
+    label: str,
+) -> tuple[bytes, bool, int | None] | None:
+    if enabled is None and minutes is None:
+        return None
+    parsed_minutes: int | None = None
+    if minutes is not None:
+        if isinstance(minutes, bool) or not isinstance(minutes, (int, float)):
+            raise ProtocolError(f"{label} duration must be a whole number of minutes")
+        if not float(minutes).is_integer():
+            raise ProtocolError(f"{label} duration must be a whole number of minutes")
+        parsed_minutes = int(minutes)
+        if parsed_minutes < 1 or parsed_minutes > 1440:
+            raise ProtocolError(f"{label} duration must be in the range 1..1440 minutes")
+    if enabled is False:
+        if parsed_minutes is not None:
+            raise ProtocolError(f"cannot set {label} duration while disabling the timer")
+        wire_minutes = confirmed_minutes if confirmed_minutes is not None else 0
+        return b"\x00" + wire_minutes.to_bytes(2, "big"), False, None
+    resolved_minutes = parsed_minutes if parsed_minutes is not None else confirmed_minutes
+    if resolved_minutes is None or resolved_minutes < 1 or resolved_minutes > 1440:
+        raise ProtocolError(f"{label} requires a valid duration in minutes (1..1440)")
+    return b"\x01" + resolved_minutes.to_bytes(2, "big"), True, resolved_minutes
+
+
 def _encode_resolved_command(
     intent: CommandIntent,
     ctx: _ResolvedCommand,
@@ -1206,6 +1418,8 @@ def _encode_resolved_command(
     confirmed_aux_heat: bool | None = None,
     confirmed_moist_cool: bool | None = None,
     confirmed_self_clean: bool | None = None,
+    confirmed_timer_on_minutes: int | None = None,
+    confirmed_timer_off_minutes: int | None = None,
     beep: bool = False,
 ) -> PlannedCommand:
     properties: list[bytes] = []
@@ -1414,6 +1628,10 @@ def _encode_resolved_command(
             or ctx.parsed_horizontal is not None
             or intent.illumination is not None
             or intent.aux_heat is not None
+            or intent.timer_on_enabled is not None
+            or intent.timer_on_minutes is not None
+            or intent.timer_off_enabled is not None
+            or intent.timer_off_minutes is not None
         ):
             expected_power = confirmed_power
 
@@ -1470,6 +1688,34 @@ def _encode_resolved_command(
         )
         expected_power = False
         expected_self_clean = intent.self_clean
+
+    timer_on_planned = _plan_relative_timer(
+        intent.timer_on_enabled,
+        intent.timer_on_minutes,
+        confirmed_minutes=confirmed_timer_on_minutes,
+        label="power-on timer",
+    )
+    expected_timer_on_enabled: bool | None = None
+    expected_timer_on_minutes: int | None = None
+    if timer_on_planned is not None:
+        timer_on_bytes, expected_timer_on_enabled, expected_timer_on_minutes = (
+            timer_on_planned
+        )
+        _set_tlv(properties, 0xC801, timer_on_bytes)
+
+    timer_off_planned = _plan_relative_timer(
+        intent.timer_off_enabled,
+        intent.timer_off_minutes,
+        confirmed_minutes=confirmed_timer_off_minutes,
+        label="power-off timer",
+    )
+    expected_timer_off_enabled: bool | None = None
+    expected_timer_off_minutes: int | None = None
+    if timer_off_planned is not None:
+        timer_off_bytes, expected_timer_off_enabled, expected_timer_off_minutes = (
+            timer_off_planned
+        )
+        _set_tlv(properties, 0xC901, timer_off_bytes)
 
     if ctx.parsed_preset not in (None, PresetMode.NONE):
         if ctx.parsed_fan is not None and ctx.parsed_preset != PresetMode.SLEEP:
@@ -1529,6 +1775,10 @@ def _encode_resolved_command(
         readback_epcs.add(0x6C01)
     if intent.illumination is not None or ctx.parsed_preset == PresetMode.SLEEP:
         readback_epcs.add(0xC101)
+    if timer_on_planned is not None:
+        readback_epcs.add(0xC801)
+    if timer_off_planned is not None:
+        readback_epcs.add(0xC901)
 
     return PlannedCommand(
         frame=frame,
@@ -1545,6 +1795,10 @@ def _encode_resolved_command(
             illumination=expected_illumination,
             aux_heat=expected_aux_heat,
             self_clean=expected_self_clean,
+            timer_on_enabled=expected_timer_on_enabled,
+            timer_on_minutes=expected_timer_on_minutes,
+            timer_off_enabled=expected_timer_off_enabled,
+            timer_off_minutes=expected_timer_off_minutes,
         ),
         readback_epcs=frozenset(readback_epcs),
     )
@@ -1560,6 +1814,8 @@ def encode_command(
     confirmed_alone_nanoe: bool | None = None,
     confirmed_aux_heat: bool | None = None,
     confirmed_moist_cool: bool | None = None,
+    confirmed_timer_on_minutes: int | None = None,
+    confirmed_timer_off_minutes: int | None = None,
     beep: bool = False,
 ) -> bytes:
     """Encode one cohesive intent as a complete ``0xA0`` command frame.
@@ -1587,6 +1843,8 @@ def encode_command(
         confirmed_alone_nanoe=confirmed_alone_nanoe,
         confirmed_aux_heat=confirmed_aux_heat,
         confirmed_moist_cool=confirmed_moist_cool,
+        confirmed_timer_on_minutes=confirmed_timer_on_minutes,
+        confirmed_timer_off_minutes=confirmed_timer_off_minutes,
         beep=beep,
     ).frame
 
@@ -1608,6 +1866,13 @@ def plan_command(
         raise ProtocolError("Auxiliary Heat is not supported")
     if intent.self_clean is not None and not capabilities.supports_self_clean:
         raise ProtocolError("Internal Self-Clean is not supported")
+    if (
+        intent.timer_on_enabled is not None
+        or intent.timer_on_minutes is not None
+        or intent.timer_off_enabled is not None
+        or intent.timer_off_minutes is not None
+    ) and not capabilities.supports_relative_timer:
+        raise ProtocolError("relative timers are not supported")
     if intent.fan is not None and intent.fan not in capabilities.fan_modes:
         raise ProtocolError(f"unsupported fan mode: {intent.fan!r}")
     if (
@@ -1670,6 +1935,8 @@ def plan_command(
         confirmed_aux_heat=confirmed_state.aux_heat,
         confirmed_moist_cool=confirmed_state.moist_cool,
         confirmed_self_clean=confirmed_state.self_clean,
+        confirmed_timer_on_minutes=confirmed_state.timer_on_minutes,
+        confirmed_timer_off_minutes=confirmed_state.timer_off_minutes,
         beep=beep,
     )
 

@@ -413,6 +413,7 @@ def _print_result(result: ProbeResult) -> None:
             "supports_illumination": result.capabilities.supports_illumination,
             "supports_sterilization": result.capabilities.supports_sterilization,
             "supports_aux_heat": result.capabilities.supports_aux_heat,
+            "supports_relative_timer": result.capabilities.supports_relative_timer,
             "supports_fresh_air": result.capabilities.supports_fresh_air,
         },
         "confirmed_state": {

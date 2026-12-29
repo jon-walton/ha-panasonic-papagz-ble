@@ -11,8 +11,7 @@ Per [`docs/adr/0002-entity-model-for-remaining-features.md`](adr/0002-entity-mod
 | Item | Wire source | Current handling in code | What is missing / blocking |
 | --- | --- | --- | --- |
 | **Sterilization** | `0x6B01` (`STERILIZATION`, 1 byte); `0xB008` `X3[4]` (`supports_sterilization`) | `supports_sterilization` decoded on `Capabilities`; `0x6B01` in `_KNOWN_STATE_EPCS` (raw bytes in `properties`) | Kept unavailable: `CS-Y18KT10N` remote/mini-app expose no Sterilization control, `6B01=01` produces conflicting raw `A1` vs. panel/app state, and `6B01=00` leaves side-effect state active (see [§1.1](#11-sterilization-0x6b01)) |
-| **Timers & Device Clock** | `0xC501` (`CURRENT_TIME`), `0xC601` (`BOOT_TIMING` daily), `0xC701` (`SHUTDOWN_TIMING` daily), `0xC801` (relative on), `0xC901` (relative off); `0xB008` `X3[6:8]` | `0xC501`–`0xC901` in `_KNOWN_STATE_EPCS` (raw bytes in `properties`); `0xC801`/`0xC901` verified on `CS-Y18KT10N` (`X3[6:8]="10"`) | No entity model or read/write codec implemented yet; daily schedules (`0xC601`/`0xC701`) and `0xC501` are unsupported/ignored on `CS-Y18KT10N` (see [§1.2](#12-timers-and-device-clock-0xc5010xc901)) |
-| **Run Forbidden Flag** | `0x8400` (`ERRORCODE`, byte 9 `runForbidden`) | Decoded into `ConfirmedState.run_forbidden`; shown in opt-in diagnostics | Not exposed as a diagnostic sensor or binary sensor |
+| **Daily Schedules & Device Clock** | `0xC501` (`CURRENT_TIME`), `0xC601` (`BOOT_TIMING` daily), `0xC701` (`SHUTDOWN_TIMING` daily); `0xB008` `X3[7]` | `0xC501`–`0xC701` in `_KNOWN_STATE_EPCS` (raw bytes in `properties`) | Unsupported/ignored on `CS-Y18KT10N` (`X3[6:8]="10"`); relative timers (`0xC801`/`0xC901`, `X3[6]=1`) are implemented as `switch` + `number` entities (see [§1.2](#12-daily-schedules-and-device-clock-0xc5010xc701)) |
 | **Standalone nanoeX Marker** | `0xC401` (`ALONE_NANOE`, 1 byte) | Decoded into `ConfirmedState.alone_nanoe`; used internally for command planning/state retention | Not exposed directly (active operation is represented by `climate` + `nanoex` switch) |
 | **Model / Capability Metadata** | `0x7F01` (`MODEL_CAP_RAW`, 20 bytes) | In `_KNOWN_STATE_EPCS` (raw bytes in `properties`) | Bytes `0..5` are ASCII `"CS-24\x00"` and bytes `6..11` mirror the 6 `0xB008` capability octets; trailing bytes `12..19` (`00 0A 00 00 00 00 00 00`) are undecoded |
 | **Away Dehumidification** | `0xC001` (`OUT_WET`, 1 byte); `0xB008` `X2[7]` | In `_KNOWN_STATE_EPCS` (raw bytes in `properties`); `X2[7]=0` on `CS-Y18KT10N` | Unsupported for `CS-Y18KT10N` (`X2[7]=0`); do not expose merely because `A1` contains a zero-valued EPC |
@@ -32,20 +31,14 @@ Per [`docs/adr/0002-entity-model-for-remaining-features.md`](adr/0002-entity-mod
   - **Cancellation & HVAC controls**: Writing `6B01=00` is accepted (`6B01` omitted in immediate `A1`, `00` on reconnect) but leaves the unit in `fan_only 27.0 °C turbo` with `C401=01` rather than restoring prior HVAC state. Changing fan (`A000`) is accepted while `6B01=01` remains active; changing HVAC mode (e.g., `heat 22 °C` with `C401=00`) or powering off (`8000=31`) clears `6B01` to `00`.
 - **Decision**: Keep Sterilization unavailable in Home Assistant (no entity exposed; `0x6B01` remains in `_KNOWN_STATE_EPCS` for opt-in diagnostics only).
 
-### 1.2 Timers and Device Clock (`0xC501`–`0xC901`)
+### 1.2 Daily Schedules and Device Clock (`0xC501`–`0xC701`)
 
-- **Relative timers (`0xC801` relative on, `0xC901` relative off — hardware-verified on `CS-Y18KT10N`, `X3[6:8]="10"`):**
-  - **Wire format:** 3 bytes `<enable:1> <minutes_uint16_be:2>` (`0x01` = enabled, `0x00` = disabled; e.g., `01003c` = enabled, 60 minutes; `000168` = disabled, 360 minutes).
-  - **No clock sync required:** Relative timers are accepted with `response=True` without writing `0xC501`, appear immediately in `0xA1`, and persist across reconnects.
-  - **Disabling behavior:** Writing `0x00` in byte 0 clears the enable byte to `0x00` while preserving the unit's previously stored minutes (the minutes bytes in a disable write are ignored).
-  - **Natural firing behavior:** When `0xC901 = 010001` (1 minute) fires, power transitions to OFF (`0x8000=31`) and `0xA1` reports `0xC801`/`0xC901` as `000168` while OFF; upon powering back ON (`0x8000=30`), `0xC901` reports `000001` (disabled, retaining the last active duration).
 - **Daily schedules (`0xC601` `BOOT_TIMING`, `0xC701` `SHUTDOWN_TIMING`) and Device Clock (`0xC501` `CURRENT_TIME`):**
   - Absent from `0xA1` on `CS-Y18KT10N` (`X3[6:8]="10"`, where `X3[6]=1` enables relative timers and `X3[7]=0`).
   - Writes to `0xC501`, `0xC601`, and `0xC701` are ignored on `CS-Y18KT10N` (neither reflected in `0xA1` nor triggered at the scheduled time).
   - **Open hardware verification (other models where `X3[7]=1`):** Verify `0xC501` clock encoding and daily schedule byte order/persistence on hardware that advertises daily schedule support.
-- **Home Assistant entity mapping:**
-  - Relative timers (`0xC801`/`0xC901`, gated on `X3[6] == "1"`) map cleanly to **`number`** (duration in minutes) + **`switch`** (enable/disable) entities, rather than `time` entities (which represent wall-clock time-of-day).
-  - Daily schedules (`0xC601`/`0xC701`, gated on `X3[7] == "1"`) would map to `time` + `switch` entities alongside `0xC501` clock sync.
+  - **Home Assistant entity mapping (if supported on other hardware):** Daily schedules (`0xC601`/`0xC701`, gated on `X3[7] == "1"`) would map to `time` + `switch` entities alongside `0xC501` clock sync.
+- *(Relative timers `0xC801`/`0xC901`, gated on `X3[6] == "1"`, are hardware-verified on `CS-Y18KT10N` and implemented as `switch` + `number` entities.)*
 
 ---
 

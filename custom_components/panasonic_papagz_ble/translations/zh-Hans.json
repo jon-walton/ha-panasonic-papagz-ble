@@ -1,0 +1,125 @@
+{
+  "entity": {
+    "climate": {
+      "papagz": {
+        "state_attributes": {
+          "preset_mode": {
+            "state": {
+              "none": "无",
+              "boost": "强力",
+              "sleep": "睡眠",
+              "moist_cool": "柔湿制冷"
+            }
+          },
+          "fan_mode": {
+            "state": {
+              "auto": "自动",
+              "quiet": "静音",
+              "low": "低风",
+              "medium": "中风",
+              "high": "高风",
+              "turbo": "超强"
+            }
+          },
+          "swing_mode": {
+            "state": {
+              "auto": "自动",
+              "swing": "摆风",
+              "pos_1": "位置 1",
+              "pos_2": "位置 2",
+              "pos_3": "位置 3",
+              "pos_4": "位置 4",
+              "pos_5": "位置 5",
+              "stop": "停止"
+            }
+          },
+          "swing_horizontal_mode": {
+            "state": {
+              "auto": "自动",
+              "swing": "摆风",
+              "center": "正对",
+              "far_left": "最左",
+              "mid_left": "偏左",
+              "mid_right": "偏右",
+              "far_right": "最右",
+              "wide": "广域",
+              "stop": "停止"
+            }
+          }
+        }
+      }
+    },
+    "button": {
+      "rescan": {
+        "name": "重新扫描 BLE 路由"
+      }
+    },
+    "switch": {
+      "nanoex": {
+        "name": "nanoeX"
+      },
+      "illumination": {
+        "name": "面板灯光"
+      },
+      "aux_heat": {
+        "name": "电辅热"
+      },
+      "self_clean": {
+        "name": "内部洁净"
+      },
+      "timer_on": {
+        "name": "定时开机"
+      },
+      "timer_off": {
+        "name": "定时关机"
+      }
+    },
+    "number": {
+      "timer_on_minutes": {
+        "name": "定时开机时长"
+      },
+      "timer_off_minutes": {
+        "name": "定时关机时长"
+      }
+    },
+    "binary_sensor": {
+      "fault": {
+        "name": "故障"
+      },
+      "run_forbidden": {
+        "name": "禁止运行"
+      }
+    },
+    "sensor": {
+      "fault_code": {
+        "name": "故障代码"
+      },
+      "humidity": {
+        "name": "湿度"
+      }
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "指令与诊断",
+        "description": "独立配置此空调的选项。协议诊断默认关闭，开启后仅会在诊断下载中添加可用于识别设备的原始 EPC 值；更改任一选项均不会发送 BLE 指令。",
+        "data": {
+          "beep_on_command": "发送指令时蜂鸣提示",
+          "protocol_diagnostics": "启用协议诊断"
+        }
+      }
+    }
+  },
+  "config": {
+    "step": {},
+    "abort": {
+      "already_configured": "此空调已配置。",
+      "cannot_connect": "无法连接空调并读取其已确认状态。",
+      "missing_identity": "空调未提供 B1 DevID 身份标识，因此未创建配置条目。",
+      "not_papagz": "该蓝牙广播不是受支持的 PAPAGZ 空调。",
+      "not_connectable": "此广播没有可用的可连接蓝牙路由。",
+      "unsupported_temperature_step": "此空调使用小数温度步进，当前版本尚无法安全控制。"
+    }
+  }
+}

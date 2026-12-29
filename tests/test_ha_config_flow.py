@@ -347,7 +347,7 @@ class ConfigFlowTests(unittest.IsolatedAsyncioTestCase):
         coordinator = hass.data["panasonic_papagz_ble"]["entry-one"]
         self.assertEqual(
             hass.config_entries.platforms,
-            ("climate", "button", "switch", "binary_sensor", "sensor"),
+            ("climate", "button", "switch", "number", "binary_sensor", "sensor"),
         )
         self.assertFalse(coordinator.initial_refresh_task.done())
         coordinator.initial_refresh_task.cancel()

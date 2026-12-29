@@ -45,6 +45,7 @@ def _capabilities_snapshot(snapshot: AirConditionerSnapshot) -> dict[str, Any]:
         "supports_illumination": capabilities.supports_illumination,
         "supports_sterilization": capabilities.supports_sterilization,
         "supports_aux_heat": capabilities.supports_aux_heat,
+        "supports_relative_timer": capabilities.supports_relative_timer,
     }
 
 
@@ -66,6 +67,10 @@ def _confirmed_state_snapshot(snapshot: AirConditionerSnapshot) -> dict[str, Any
         "illumination": state.illumination,
         "aux_heat": state.aux_heat,
         "self_clean": state.self_clean,
+        "timer_on_enabled": state.timer_on_enabled,
+        "timer_on_minutes": state.timer_on_minutes,
+        "timer_off_enabled": state.timer_off_enabled,
+        "timer_off_minutes": state.timer_off_minutes,
         "fault_active": state.fault_active,
         "error_code": state.error_code,
         "run_forbidden": state.run_forbidden,

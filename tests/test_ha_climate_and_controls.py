@@ -9,6 +9,8 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
             PAPAGZIlluminationSwitch,
             PAPAGZNanoeSwitch,
             PAPAGZSelfCleanSwitch,
+            PAPAGZTimerOffSwitch,
+            PAPAGZTimerOnSwitch,
             async_setup_entry as async_setup_switches,
         )
 
@@ -41,6 +43,8 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
                 PAPAGZIlluminationSwitch,
                 PAPAGZAuxHeatSwitch,
                 PAPAGZSelfCleanSwitch,
+                PAPAGZTimerOnSwitch,
+                PAPAGZTimerOffSwitch,
             ],
         )
         self.assertEqual(
@@ -50,6 +54,8 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
                 "B812DAFA44CC_0900_CS-Y18KT10N_illumination",
                 "B812DAFA44CC_0900_CS-Y18KT10N_aux_heat",
                 "B812DAFA44CC_0900_CS-Y18KT10N_self_clean",
+                "B812DAFA44CC_0900_CS-Y18KT10N_timer_on",
+                "B812DAFA44CC_0900_CS-Y18KT10N_timer_off",
             ],
         )
         self.assertTrue(all(entity.device_info == entities[0].device_info for entity in entities))
@@ -57,6 +63,8 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(entities[1].is_on)
         self.assertTrue(entities[2].is_on)
         self.assertFalse(entities[3].is_on)
+        self.assertFalse(entities[4].is_on)
+        self.assertFalse(entities[5].is_on)
         self.assertTrue(all(entity.available for entity in entities))
 
     async def test_unsupported_feature_switches_are_not_created_after_setup(self) -> None:
@@ -3349,6 +3357,7 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(manifest["domain"], "panasonic_papagz_ble")
         self.assertEqual(manifest["name"], "Panasonic PAPAGZ BLE")
+        self.assertEqual(manifest["version"], "0.2.0")
         self.assertEqual(manifest["integration_type"], "device")
         self.assertTrue(manifest["config_flow"])
         self.assertEqual(manifest["dependencies"], ["bluetooth", "bluetooth_adapters"])
@@ -3374,6 +3383,20 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
                 / "custom_components/panasonic_papagz_ble/translations/en.json"
             ).read_text()
         )
+        zh_hans = json.loads(
+            (
+                root
+                / "custom_components/panasonic_papagz_ble/translations/zh-Hans.json"
+            ).read_text()
+        )
+
+        def key_shape(node: object) -> object:
+            if isinstance(node, dict):
+                return {key: key_shape(value) for key, value in node.items()}
+            return None
+
+        self.assertEqual(key_shape(translation), key_shape(strings))
+        self.assertEqual(key_shape(zh_hans), key_shape(strings))
         self.assertEqual(
             strings["entity"]["button"]["rescan"]["name"],
             "Rescan BLE route",
@@ -3384,18 +3407,40 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
         )
         expected_diagnostics = {
             "fault": "Fault",
+            "run_forbidden": "Run forbidden",
             "fault_code": "Fault code",
             "humidity": "Humidity",
         }
         for translation_document in (strings, translation):
-            self.assertEqual(
-                translation_document["entity"]["binary_sensor"]["fault"]["name"],
-                expected_diagnostics["fault"],
-            )
+            for key in ("fault", "run_forbidden"):
+                self.assertEqual(
+                    translation_document["entity"]["binary_sensor"][key]["name"],
+                    expected_diagnostics[key],
+                )
             for key in ("fault_code", "humidity"):
                 self.assertEqual(
                     translation_document["entity"]["sensor"][key]["name"],
                     expected_diagnostics[key],
+                )
+            for key, label in (
+                ("nanoex", "nanoeX"),
+                ("illumination", "Panel illumination"),
+                ("aux_heat", "Auxiliary Heat"),
+                ("self_clean", "Internal Self-Clean"),
+                ("timer_on", "Power-on timer"),
+                ("timer_off", "Power-off timer"),
+            ):
+                self.assertEqual(
+                    translation_document["entity"]["switch"][key]["name"],
+                    label,
+                )
+            for key, label in (
+                ("timer_on_minutes", "Power-on timer duration"),
+                ("timer_off_minutes", "Power-off timer duration"),
+            ):
+                self.assertEqual(
+                    translation_document["entity"]["number"][key]["name"],
+                    label,
                 )
             state_attributes = translation_document["entity"]["climate"]["papagz"][
                 "state_attributes"
@@ -3811,6 +3856,179 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
         await climate.async_turn_on()
         self.assertTrue(coordinator_resume.data.state.power)
         self.assertFalse(self_clean_resume.is_on)
+
+    async def test_relative_timer_switches_and_numbers_lifecycle_and_coalescing(self) -> None:
+        from custom_components.panasonic_papagz_ble.switch import (
+            PAPAGZSelfCleanSwitch,
+            async_setup_entry as async_setup_switches,
+        )
+
+        # Unsupported capability omits timer switches and timer numbers
+        unsupported_transport = DiscoveryGatt((B1, A1))
+        unsupported_coordinator = PAPAGZCoordinator(
+            None,
+            "address-unsupported",
+            client=PapagzClient(
+                address="address-unsupported",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(unsupported_transport),
+                indication_timeout=0.01,
+            ),
+        )
+        unsupported_transport.read_gatt_char = (
+            lambda _uuid: (
+                unsupported_transport.callback(None, bytearray(B1)),
+                unsupported_transport.callback(None, bytearray(A1)),
+                _resolved(b"0,83,228,44,0,0"),
+            )[-1]
+        )
+        await unsupported_coordinator.async_refresh()
+        unsupported_hass = SimpleNamespace(
+            data={"panasonic_papagz_ble": {"entry-unsupported": unsupported_coordinator}}
+        )
+        unsupported_entry = SimpleNamespace(entry_id="entry-unsupported")
+        added_switches: list[Any] = []
+        added_numbers: list[Any] = []
+        await async_setup_switches(unsupported_hass, unsupported_entry, added_switches.extend)
+        await async_setup_numbers(unsupported_hass, unsupported_entry, added_numbers.extend)
+        self.assertEqual(
+            [type(entity) for entity in added_switches],
+            [
+                PAPAGZNanoeSwitch,
+                PAPAGZIlluminationSwitch,
+                PAPAGZAuxHeatSwitch,
+                PAPAGZSelfCleanSwitch,
+            ],
+        )
+        self.assertNotIn(PAPAGZTimerOnSwitch, [type(e) for e in added_switches])
+        self.assertNotIn(PAPAGZTimerOffSwitch, [type(e) for e in added_switches])
+        self.assertEqual(added_numbers, [])
+
+        # Supported CS-Y18KT10N capability exposes timer switches and numbers
+        set_on_60 = A1.replace(
+            bytes.fromhex("c80103000168"), bytes.fromhex("c8010301003c")
+        )
+        disable_on_retained = set_on_60.replace(
+            bytes.fromhex("c8010301003c"), bytes.fromhex("c8010300003c")
+        )
+        coalesced_off_timer_and_power = disable_on_retained.replace(
+            bytes.fromhex("80000130"), bytes.fromhex("80000131")
+        ).replace(
+            bytes.fromhex("c90103000168"), bytes.fromhex("c9010301001e")
+        )
+        transport = ControlGatt(
+            initial_state=A1,
+            confirmations=(set_on_60, disable_on_retained, coalesced_off_timer_and_power),
+            realistic_16_prop=True,
+        )
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            command_coalesce_delay=0.01,
+            beep_on_command=True,
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(transport),
+                indication_timeout=0.01,
+            ),
+        )
+        await coordinator.async_refresh()
+        hass = SimpleNamespace(data={"panasonic_papagz_ble": {"entry-one": coordinator}})
+        entry = SimpleNamespace(entry_id="entry-one")
+        supported_switches: list[Any] = []
+        supported_numbers: list[Any] = []
+        await async_setup_switches(hass, entry, supported_switches.extend)
+        await async_setup_numbers(hass, entry, supported_numbers.extend)
+        self.assertTrue(any(isinstance(e, PAPAGZTimerOnSwitch) for e in supported_switches))
+        self.assertTrue(any(isinstance(e, PAPAGZTimerOffSwitch) for e in supported_switches))
+        self.assertEqual(
+            [type(e) for e in supported_numbers],
+            [PAPAGZTimerOnMinutesNumber, PAPAGZTimerOffMinutesNumber],
+        )
+
+        timer_on_switch = PAPAGZTimerOnSwitch(coordinator)
+        timer_off_switch = PAPAGZTimerOffSwitch(coordinator)
+        timer_on_minutes = PAPAGZTimerOnMinutesNumber(coordinator)
+        timer_off_minutes = PAPAGZTimerOffMinutesNumber(coordinator)
+        self.assertFalse(timer_on_switch.is_on)
+        self.assertEqual(timer_on_minutes.native_value, 360.0)
+        self.assertEqual(timer_on_minutes.native_min_value, 1)
+        self.assertEqual(timer_on_minutes.native_max_value, 1440)
+        self.assertEqual(timer_on_minutes.native_step, 1)
+
+        with self.assertRaises(ServiceValidationError):
+            await timer_on_minutes.async_set_native_value(15.5)
+        self.assertEqual(transport.writes, [])
+
+        # Setting duration writes and enables in one transaction
+        transport.confirmations = (to_16_prop_a1(set_on_60),)
+        await timer_on_minutes.async_set_native_value(60.0)
+        self.assertEqual(
+            transport.writes[0][1],
+            bytes.fromhex("a00a02c8010301003cd0000141"),
+        )
+        self.assertTrue(timer_on_switch.is_on)
+        self.assertEqual(timer_on_minutes.native_value, 60.0)
+
+        # Disabling clears enable byte while keeping confirmed minutes
+        transport.confirmations = (to_16_prop_a1(disable_on_retained),)
+        await timer_on_switch.async_turn_off()
+        self.assertEqual(
+            transport.writes[1][1],
+            bytes.fromhex("a00a02c8010300003cd0000141"),
+        )
+        self.assertFalse(timer_on_switch.is_on)
+        self.assertEqual(timer_on_minutes.native_value, 60.0)
+
+        # Coalescing climate power-off with timer-off duration writes one frame
+        transport.confirmations = (to_16_prop_a1(coalesced_off_timer_and_power),)
+        await asyncio.gather(
+            PAPAGZClimate(coordinator).async_turn_off(),
+            timer_off_minutes.async_set_native_value(30.0),
+        )
+        self.assertEqual(
+            transport.writes[2][1],
+            bytes.fromhex("a00e0380000131c9010301001ed0000141"),
+        )
+        self.assertFalse(coordinator.data.state.power)
+        self.assertTrue(timer_off_switch.is_on)
+        self.assertEqual(timer_off_minutes.native_value, 30.0)
+
+    async def test_run_forbidden_binary_sensor_reflects_confirmed_8400_flag(self) -> None:
+        forbidden_a1 = A1.replace(
+            bytes.fromhex("84000a2a00000b010000000000"),
+            bytes.fromhex("84000a2a00000b010000000001"),
+        )
+        frames = iter((A1, forbidden_a1))
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            expected_identity=Identity(
+                dev_id="B812DAFA44CC_0900_CS-Y18KT10N",
+                mac="B8:12:DA:FA:44:CC",
+                category="0900",
+                model="CS-Y18KT10N",
+            ),
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(
+                    DiscoveryGatt((B1, next(frames)))
+                ),
+                indication_timeout=0.01,
+            ),
+        )
+        sensor = PAPAGZRunForbiddenBinarySensor(coordinator)
+        self.assertIsNone(sensor.is_on)
+        self.assertEqual(sensor.entity_category, EntityCategory.DIAGNOSTIC)
+        self.assertEqual(sensor.device_class, BinarySensorDeviceClass.PROBLEM)
+
+        await coordinator.async_refresh()
+        self.assertFalse(sensor.is_on)
+
+        await coordinator.async_refresh()
+        self.assertTrue(sensor.is_on)
 
 
 

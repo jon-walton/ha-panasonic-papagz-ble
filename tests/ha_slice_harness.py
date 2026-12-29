@@ -169,6 +169,39 @@ class FakeSensorEntity(FakeEntity):
         return self._attr_native_unit_of_measurement
 
 
+class FakeNumberEntity(FakeEntity):
+    _attr_device_class = None
+    _attr_mode = None
+    _attr_native_min_value = None
+    _attr_native_max_value = None
+    _attr_native_step = None
+    _attr_native_unit_of_measurement = None
+
+    @property
+    def device_class(self):
+        return self._attr_device_class
+
+    @property
+    def mode(self):
+        return self._attr_mode
+
+    @property
+    def native_min_value(self):
+        return self._attr_native_min_value
+
+    @property
+    def native_max_value(self):
+        return self._attr_native_max_value
+
+    @property
+    def native_step(self):
+        return self._attr_native_step
+
+    @property
+    def native_unit_of_measurement(self):
+        return self._attr_native_unit_of_measurement
+
+
 class HVACMode:
     OFF = "off"
     AUTO = "auto"
@@ -190,6 +223,20 @@ class ClimateEntityFeature(IntFlag):
 
 class UnitOfTemperature:
     CELSIUS = "°C"
+
+
+class UnitOfTime:
+    MINUTES = "min"
+
+
+class NumberDeviceClass:
+    DURATION = "duration"
+
+
+class NumberMode:
+    AUTO = "auto"
+    BOX = "box"
+    SLIDER = "slider"
 
 
 class EntityCategory:
@@ -220,6 +267,7 @@ if "homeassistant" not in sys.modules:
         ),
         "homeassistant.components": ModuleType("homeassistant.components"),
         "homeassistant.components.button": ModuleType("homeassistant.components.button"),
+        "homeassistant.components.number": ModuleType("homeassistant.components.number"),
         "homeassistant.components.switch": ModuleType("homeassistant.components.switch"),
         "homeassistant.components.binary_sensor": ModuleType(
             "homeassistant.components.binary_sensor"
@@ -331,6 +379,9 @@ if "homeassistant" not in sys.modules:
     )
     modules["homeassistant.helpers.update_coordinator"].UpdateFailed = RuntimeError
     modules["homeassistant.components.button"].ButtonEntity = FakeButtonEntity
+    modules["homeassistant.components.number"].NumberEntity = FakeNumberEntity
+    modules["homeassistant.components.number"].NumberDeviceClass = NumberDeviceClass
+    modules["homeassistant.components.number"].NumberMode = NumberMode
     modules["homeassistant.components.switch"].SwitchEntity = FakeSwitchEntity
     modules["homeassistant.components.binary_sensor"].BinarySensorEntity = (
         FakeBinarySensorEntity
@@ -345,11 +396,13 @@ if "homeassistant" not in sys.modules:
     modules["homeassistant.components.climate.const"].ClimateEntityFeature = ClimateEntityFeature
     modules["homeassistant.components.climate.const"].HVACMode = HVACMode
     modules["homeassistant.const"].UnitOfTemperature = UnitOfTemperature
+    modules["homeassistant.const"].UnitOfTime = UnitOfTime
     modules["homeassistant.const"].PERCENTAGE = "%"
     modules["homeassistant.const"].Platform = SimpleNamespace(
         CLIMATE="climate",
         BUTTON="button",
         SWITCH="switch",
+        NUMBER="number",
         BINARY_SENSOR="binary_sensor",
         SENSOR="sensor",
     )
@@ -384,9 +437,17 @@ from custom_components.panasonic_papagz_ble.switch import (  # noqa: E402
     PAPAGZAuxHeatSwitch,
     PAPAGZIlluminationSwitch,
     PAPAGZNanoeSwitch,
+    PAPAGZTimerOffSwitch,
+    PAPAGZTimerOnSwitch,
+)
+from custom_components.panasonic_papagz_ble.number import (  # noqa: E402
+    PAPAGZTimerOffMinutesNumber,
+    PAPAGZTimerOnMinutesNumber,
+    async_setup_entry as async_setup_numbers,
 )
 from custom_components.panasonic_papagz_ble.binary_sensor import (  # noqa: E402
     PAPAGZFaultBinarySensor,
+    PAPAGZRunForbiddenBinarySensor,
 )
 from custom_components.panasonic_papagz_ble.sensor import (  # noqa: E402
     PAPAGZFaultCodeSensor,
