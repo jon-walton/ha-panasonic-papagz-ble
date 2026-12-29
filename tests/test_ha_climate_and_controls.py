@@ -786,8 +786,46 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
             await entity.async_set_swing_horizontal_mode("center")
         self.assertEqual(transport.writes, [])
 
-    async def test_fan_change_while_confirmed_off_is_rejected_without_writing(self) -> None:
-        transport = ControlGatt(initial_state=A1_OFF, confirmations=())
+    async def test_off_fan_write_preserves_power_and_writes_wind_set_only(
+        self,
+    ) -> None:
+        for beep, expected_frame in (
+            (True, bytes.fromhex("a00802a0000132d0000141")),
+            (False, bytes.fromhex("a00401a0000132")),
+        ):
+            with self.subTest(beep=beep):
+                preserved_off = A1_OFF.replace(
+                    bytes.fromhex("a0000141"), bytes.fromhex("a0000132")
+                )
+                transport = ControlGatt(
+                    initial_state=A1_OFF, confirmations=(preserved_off,)
+                )
+                coordinator = PAPAGZCoordinator(
+                    None,
+                    "address-one",
+                    client=PapagzClient(
+                        address="address-one",
+                        ble_device=object(),
+                        connector=lambda *_args, **_kwargs: _resolved(transport),
+                        indication_timeout=0.01,
+                    ),
+                    beep_on_command=beep,
+                    command_coalesce_delay=0.01,
+                )
+                await coordinator.async_refresh()
+
+                climate = PAPAGZClimate(coordinator)
+                await climate.async_set_fan_mode("low")
+
+                self.assertEqual(transport.writes[0][1], expected_frame)
+                self.assertEqual(climate.hvac_mode, HVACMode.OFF)
+                self.assertEqual(climate.fan_mode, "low")
+
+    async def test_off_fan_readback_that_powers_on_is_not_confirmed(self) -> None:
+        unexpected_on = A1.replace(
+            bytes.fromhex("a0000141"), bytes.fromhex("a0000132")
+        )
+        transport = ControlGatt(initial_state=A1_OFF, confirmations=(unexpected_on,))
         coordinator = PAPAGZCoordinator(
             None,
             "address-one",
@@ -801,10 +839,13 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
         )
         await coordinator.async_refresh()
 
-        with self.assertRaisesRegex(ServiceValidationError, "confirmed off"):
+        with self.assertRaisesRegex(
+            HomeAssistantError, r"power \(expected=False, got=True\)"
+        ):
             await PAPAGZClimate(coordinator).async_set_fan_mode("low")
 
-        self.assertEqual(transport.writes, [])
+        self.assertFalse(coordinator.data.state.power)
+        self.assertEqual(coordinator.data.state.fan.value, "auto")
 
     async def test_every_fan_mode_writes_complete_beep_and_silent_frames(self) -> None:
         cases = (

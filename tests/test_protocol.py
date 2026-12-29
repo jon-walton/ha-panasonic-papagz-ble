@@ -547,10 +547,6 @@ class CommandPlanningTests(unittest.TestCase):
                 CommandIntent(mode=HvacMode.FAN_ONLY, preset=PresetMode.SLEEP),
             ),
             (
-                self._golden_state(power=False, mode=HvacMode.COOL),
-                CommandIntent(fan=FanMode.HIGH),
-            ),
-            (
                 self._golden_state(power=True, mode=HvacMode.COOL),
                 CommandIntent(mode=HvacMode.DRY, preset=PresetMode.BOOST),
             ),
@@ -570,6 +566,45 @@ class CommandPlanningTests(unittest.TestCase):
                         confirmed_state=state,
                         capabilities=caps,
                     )
+
+    def test_fan_only_while_confirmed_off_preserves_power_and_omits_run_status(
+        self,
+    ) -> None:
+        caps = decode_capabilities("0,83,228,46,0,0")
+        off_state = self._golden_state(power=False, mode=HvacMode.HEAT)
+
+        planned_beep = plan_command(
+            CommandIntent(fan=FanMode.LOW),
+            confirmed_state=off_state,
+            capabilities=caps,
+            beep=True,
+        )
+        self.assertEqual(planned_beep.frame, bytes.fromhex("a00802a0000132d0000141"))
+        self.assertEqual(
+            planned_beep.expected,
+            CommandIntent(power=False, fan=FanMode.LOW, aux_heat=False),
+        )
+
+        planned_silent = plan_command(
+            CommandIntent(fan=FanMode.LOW),
+            confirmed_state=off_state,
+            capabilities=caps,
+            beep=False,
+        )
+        self.assertEqual(planned_silent.frame, bytes.fromhex("a00401a0000132"))
+        self.assertEqual(
+            planned_silent.expected,
+            CommandIntent(power=False, fan=FanMode.LOW, aux_heat=False),
+        )
+
+        self.assertEqual(
+            encode_command(
+                CommandIntent(fan=FanMode.LOW),
+                confirmed_power=False,
+                beep=True,
+            ),
+            bytes.fromhex("a00802a0000132d0000141"),
+        )
 
     def test_merged_resolves_power_off_and_active_feature_conflicts_deterministically(
         self,

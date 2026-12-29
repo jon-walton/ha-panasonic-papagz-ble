@@ -1069,11 +1069,12 @@ def _resolve_command(
     active_power_intent = (
         parsed_mode is not None
         or temperature_raw is not None
-        or parsed_fan is not None
+        or (parsed_fan is not None and confirmed_power is not False)
         or active_preset
     )
     has_intent = (
         active_power_intent
+        or parsed_fan is not None
         or parsed_vertical is not None
         or parsed_horizontal is not None
         or parsed_preset is not None
@@ -1088,7 +1089,7 @@ def _resolve_command(
         raise ProtocolError(
             "a command must contain power, mode, temperature, fan, vane, or preset intent"
         )
-    if power is False and active_power_intent:
+    if power is False and (active_power_intent or parsed_fan is not None):
         raise ProtocolError(
             "power-off cannot be combined with active mode, temperature, fan, or preset intent"
         )
@@ -1357,6 +1358,7 @@ def _encode_resolved_command(
             expected_power = True
         if expected_power is None and (
             ctx.parsed_preset == PresetMode.NONE
+            or ctx.parsed_fan is not None
             or ctx.parsed_vertical is not None
             or ctx.parsed_horizontal is not None
             or intent.illumination is not None
@@ -1494,9 +1496,10 @@ def encode_command(
 ) -> bytes:
     """Encode one cohesive intent as a complete ``0xA0`` command frame.
 
-    Mode, temperature, or fan intent implicitly includes power-on, matching the
-    verified compound command pattern. Vane intent preserves power unless another
-    field explicitly changes it. This function is pure wire encoding; no I/O is done.
+    Mode or temperature intent implicitly includes power-on, matching the
+    verified compound command pattern. Fan-only and vane intents preserve
+    confirmed power when off unless another field explicitly changes it. This
+    function is pure wire encoding; no I/O is done.
     """
 
     ctx = _resolve_command(
@@ -1562,10 +1565,6 @@ def plan_command(
     effective_power = ctx.effective_power
     assert effective_mode is not None and effective_power is not None
 
-    if intent.fan is not None and not effective_power:
-        raise ProtocolError(
-            "fan changes while the air conditioner is confirmed off are not supported"
-        )
     if intent.aux_heat is not None and (
         not effective_power or effective_mode != HvacMode.HEAT
     ):
