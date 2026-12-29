@@ -5,7 +5,7 @@ This context covers local Home Assistant control of mainland-China Panasonic air
 ## Language
 
 **Air conditioner**:
-An indoor wall unit controlled over the PAPAGZ BLE protocol. `CS-Y18KT10N` is the initially verified model, while other models may expose overlapping or different capabilities.
+An indoor wall unit controlled over the PAPAGZ BLE protocol. `CS-Y18KT10N` is the primary hardware-verified model, while other models may expose overlapping or different capabilities.
 _Avoid_: device, AC, endpoint
 
 **DevID**:

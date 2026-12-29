@@ -2,13 +2,13 @@
 
 [简体中文](README.zh-CN.md)
 
-Local Bluetooth Low Energy control for supported mainland-China Panasonic air conditioners using the PAPAGZ protocol. The initially hardware-verified model is `CS-Y18KT10N`.
+Local Bluetooth Low Energy control for supported mainland-China Panasonic air conditioners using the PAPAGZ protocol. The primary hardware-verified model is `CS-Y18KT10N`.
 
 This repository is a HACS-compatible custom integration. The installable code is exclusively in `custom_components/panasonic_papagz_ble/`; development files, tests, and deployment tooling are not copied into Home Assistant.
 
 ## Status and safety
 
-The integration discovers connectable advertisements named `PAPAGZ-CS*`, `PAPAGZ-CZ*`, or `PAPAGZ#*`, obtains the stable DevID over GATT, and exposes confirmed power, mode, and whole-degree target temperature. Identical models are shown with the final DevID identifier characters so users can select the intended unit. The initial release deliberately refuses capability sets with fractional temperature steps rather than scaling unverified writes or exposing misleading climate metadata. It does not expose a synthetic room temperature. Commands are confirmed by a matching `0xA1` indication and are never replayed automatically after a write attempt.
+The integration discovers connectable advertisements named `PAPAGZ-CS*`, `PAPAGZ-CZ*`, or `PAPAGZ#*`, obtains the stable DevID over GATT, and exposes confirmed power, mode, and whole-degree target temperature. Identical models are shown with the final DevID identifier characters so users can select the intended unit. It refuses capability sets with fractional temperature steps rather than scaling unverified writes or exposing misleading climate metadata, and it does not expose a synthetic room temperature. Commands are confirmed by a matching `0xA1` indication and are never replayed automatically after a write attempt.
 
 Automated tests use a fake GATT boundary and never access Bluetooth or a physical air conditioner. The standalone probe is read-only by default. A live write is a separate, explicitly guarded human workflow; no test, deployment command, or routine smoke test can invoke it implicitly.
 
@@ -26,14 +26,14 @@ Home Assistant installs custom integrations from the repository's `custom_compon
 
 ### Direct deployment from a source checkout
 
-For private local iteration, clone the repository on the development Mac and configure only its gitignored local connection file:
+For local development, clone the repository on a workstation and configure only its gitignored local connection file:
 
 ```bash
 cp .env.example .env
 # Set every value in .env; keep passwords/tokens out of the file.
 ```
 
-Verify that the selected `HA_HOST` and `HA_USER` already work with the Mac's SSH key or SSH config, without an interactive password prompt. Then deploy:
+Verify that the selected `HA_HOST` and `HA_USER` already work with the workstation's SSH key or SSH config, without an interactive password prompt. Then deploy:
 
 ```bash
 ./scripts/deploy-to-home-assistant.sh
@@ -41,13 +41,13 @@ Verify that the selected `HA_HOST` and `HA_USER` already work with the Mac's SSH
 
 The script fails before SSH or rsync if `.env` is missing, a value is empty or unsafe, `ssh`/`rsync` is unavailable, or inherited environment variables might supply a fallback host. It uses noninteractive existing SSH authentication and synchronizes only `custom_components/panasonic_papagz_ble/` to the configured `custom_components` directory. `--delete` applies only inside that one integration destination.
 
-See [Local development and deployment](docs/local-development.md) for the nearby-Mac/remote-Mac workflows, reload and restart rules, and the guarded live-probe workflow.
+See [Local development and deployment](docs/local-development.md) for local/remote SSH workflows, reload and restart rules, and the guarded live-probe workflow.
 
 ## Upgrades
 
-- **Source checkout:** update or switch to the intended commit, rerun the deployment script, and follow the restart guidance below. This is the current private-development path and does not depend on a tag or release.
+- **Source checkout:** update or switch to the intended commit, rerun the deployment script, and follow the restart guidance below.
 - **HACS checkout/custom repository install:** update through HACS and restart when HACS reports the files are replaced. Do not mix it with direct rsync deployment.
-- **Future tagged release:** release archives are optional and are not currently automated. If tagged releases are later published, install/upgrade through HACS's release selection or copy only the `custom_components/panasonic_papagz_ble/` directory from the selected archive. A tag is never silently substituted when a source commit is explicitly deployed.
+- **Tagged releases:** if published, install or upgrade through HACS or copy only `custom_components/panasonic_papagz_ble/` from the selected archive.
 
 ## Reload or restart after development changes
 

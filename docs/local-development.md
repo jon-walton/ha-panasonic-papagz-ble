@@ -2,7 +2,7 @@
 
 ## Deployment source of truth
 
-The Home Assistant host receives only `custom_components/panasonic_papagz_ble/`. The repository, tests, `.env`, protocol documents, and scripts remain on the private development Mac.
+The Home Assistant host receives only `custom_components/panasonic_papagz_ble/`. The repository, tests, `.env`, protocol documents, and scripts remain on the local development machine.
 
 ```text
 private checkout                              Home Assistant config
@@ -24,7 +24,7 @@ HA_USER=existing-ssh-user
 HA_CONFIG_DIR=/config
 ```
 
-`.env` is gitignored. Do not put passwords, private keys, or long-lived tokens in it. Set up and test the host and user through the Mac's existing SSH keys and `~/.ssh/config` before deployment.
+`.env` is gitignored. Do not put passwords, private keys, or long-lived tokens in it. Set up and test the host and user through existing SSH keys and `~/.ssh/config` before deployment.
 
 The deployment script deliberately has no default host, user, or config directory. It ignores inherited values for these three variables, validates the local file, and passes `BatchMode=yes` plus strict host-key checking to SSH. A missing key, unknown or changed host key, unreachable host, or bad permissions therefore fails; the script does not fall back to a committed address or prompt for a password.
 
@@ -36,15 +36,15 @@ Deploy from any working directory inside or outside the checkout:
 
 The first SSH command creates only the configured custom-components parent. Rsync then synchronizes only the PAPAGZ integration with `--delete`; no repository-level or Home Assistant configuration files are transferred.
 
-## Private Mac workflow: nearby and later remote
+## Local and remote deployment workflows
 
-### Nearby development
+### Local network deployment
 
-While the Mac is near the Home Assistant Raspberry Pi, use a local SSH-config alias (for example an mDNS-backed alias) in `HA_HOST`. Pull the intended checkout commit, run the offline tests, deploy the integration, and fully restart Home Assistant when integration code or metadata changed. BLE probing from the Mac is useful only for nearby hardware inspection and is not part of the production integration's dependency path.
+When the development machine is on the same network as the Home Assistant host, use a local SSH-config alias (for example an mDNS-backed alias) in `HA_HOST`. Pull the intended commit, run the offline tests, deploy the integration, and fully restart Home Assistant when integration code or metadata changed. BLE probing from the workstation is useful only for nearby hardware inspection and is not part of the production integration's dependency path.
 
-### Later remote access
+### Remote deployment
 
-The Mac may move elsewhere. Keep the same private checkout and `.env`, but set `HA_HOST` to an existing SSH alias that reaches the Pi through the user's approved private network or VPN arrangement. No public Home Assistant port, embedded password, or portable credential is added to the repository. The same checked command works; the integration continues to use the Pi's Home Assistant Bluetooth environment, not the Mac.
+When working remotely, keep the same checkout and `.env`, and set `HA_HOST` to an SSH alias that reaches the Home Assistant host through an approved private network or VPN arrangement. No public Home Assistant port, embedded password, or portable credential is added to the repository. The same checked command works; the integration continues to use the Home Assistant host's Bluetooth environment, not the workstation.
 
 When the remote route is unavailable, deployment fails closed. Do not replace the validated host with an ad-hoc fallback address in the committed files.
 
@@ -56,12 +56,12 @@ After a beep-option change, the entry can be reloaded in **Settings → Devices 
 
 ## Hardware-test preconditions
 
-The initial hardware validation established that the PAPAGZ radio is a single-client surface. Before any live check:
+The PAPAGZ radio is a single-client surface. Before any live check:
 
-1. Keep the intended unit physically observable and identify it by DevID, not by the macOS/CoreBluetooth transport UUID.
+1. Keep the intended unit physically observable and identify it by DevID, not by the platform-specific BLE transport UUID.
 2. Close the WeChat mini program and avoid simultaneous Home Assistant, proxy, or other GATT clients. A competing client can make the unit disappear from discovery, refuse connection, or delay indications.
 3. Run a read-only probe before every write session. Confirm identity, current power, mode, and target temperature, and do not proceed when a value differs from the human's observation.
-4. Treat the flashing Wi-Fi configuration light as unrelated to the initial BLE-control success: after provisioning state is resolved, reads and writes were verified with that light off. If only one unit appears or connection attempts fail, first resolve current client/provisioning contention rather than inferring that the integration needs the flashing light.
+4. Treat the flashing Wi-Fi configuration light as unrelated to BLE control; reads and writes work with that light off. If a unit does not appear or connection attempts fail, resolve client or provisioning contention rather than relying on the indicator light.
 5. Use one guarded write per invocation. Check the physical display and audible beep after it; a matching A1 is protocol confirmation, not a substitute for physical observation. On disagreement, stop without replay or automatic restoration.
 
 ## Reversible live temperature check

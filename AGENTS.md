@@ -19,3 +19,8 @@ Run `./scripts/check` before committing or reporting completion. Deploy updates 
 ### Protocol evidence and review standards
 
 For PAPAGZ framing, captures, capabilities, EPC mappings, and golden bytes, start with `docs/panasonic-ble-ha-spec.md` and the sanitized `docs/papagz-protocol-reference.md`. Review changes against `CODING_STANDARDS.md`.
+
+### Documentation
+
+- Document current behavior, verified protocol facts, and open questions. Do not add historical commentary (dates, issue or ticket numbers, superseded hypotheses, or "initial release" / "previously" framing) unless needed to explain a non-obvious constraint.
+- Never reference personal locations, room names, physical setup details, personal host hardware, or machine-specific paths.

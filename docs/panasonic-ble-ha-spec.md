@@ -4,7 +4,7 @@
 
 This document specifies the local Bluetooth Low Energy (BLE) GATT protocol used by Panasonic mainland China smart air conditioners controlled by the WeChat mini program `松下空调智控` (AppID `wx18151d8b3f17513f`, package version 21), along with the architecture for a local-only Home Assistant custom integration.
 
-All protocol details below were extracted directly from the unpacked mini program source (`utils/bluetooth.js`, `utils/sendInstruction.js`, `utils/util.js`, `deviceInfoSub/pages/deviceIndex/deviceIndex.js`, `deviceInfoSub/pages/more/more.js`, `deviceInfoSub/pages/airConditioner/airConditioner.js`) and validated with live read-only BLE captures against two installed Panasonic `CS-Y18KT10N` (`KFR-50GW/BpYT10N`) wall units on 2026-12-28.
+All protocol details below were extracted from the mini program source (`utils/bluetooth.js`, `utils/sendInstruction.js`, `utils/util.js`, `deviceInfoSub/pages/deviceIndex/deviceIndex.js`, `deviceInfoSub/pages/more/more.js`, `deviceInfoSub/pages/airConditioner/airConditioner.js`) and validated with live BLE captures against Panasonic `CS-Y18KT10N` (`KFR-50GW/BpYT10N`) hardware.
 
 ### Key Characteristics
 
@@ -218,13 +218,13 @@ Pay close attention to value byte lengths: several EPCs require 2 or 3 bytes on 
 
 Replicate these multi-property writes so the indoor unit's firmware accepts state transitions cleanly:
 
-1. **Switching HVAC mode (e.g., Cool/Heat/Dry/Fan):** Send `WARN_SET` (if mode has a temperature), `RUN_STATUS = 0x30`, `RUN_MODE = <target>`, and `ALONE_NANOE = 0x00`. Entering Heat must explicitly carry the prior confirmed `AUXILIARY_HEAT` latch as `6C01 = 00` or `01`; omission enables Auxiliary Heat on observed hardware. The same `AUXILIARY_HEAT` carry-forward applies when powering on into the previously confirmed Heat mode. A hardware-observed Heat + nanoeX ON to Fan transition uses one compound frame carrying `F201=2000` and `C401=00`; the matching decoded production readback is active Fan + nanoeX ON + `C401=01`. Treat that marker as valid confirmation only alongside confirmed `RUN_STATUS=ON`. The full post-write `A1` bytes were not retained, so the test fixture reconstructs the exact decoded tuple in the existing golden frame envelope.
+1. **Switching HVAC mode (e.g., Cool/Heat/Dry/Fan):** Send `WARN_SET` (if mode has a temperature), `RUN_STATUS = 0x30`, `RUN_MODE = <target>`, and `ALONE_NANOE = 0x00`. Entering Heat must explicitly carry the prior confirmed `AUXILIARY_HEAT` latch as `6C01 = 00` or `01`; omission enables Auxiliary Heat on observed hardware. The same `AUXILIARY_HEAT` carry-forward applies when powering on into the previously confirmed Heat mode. A hardware-observed Heat + nanoeX ON to Fan transition uses one compound frame carrying `F201=2000` and `C401=00`; the matching decoded readback is active Fan + nanoeX ON + `C401=01`. Treat that marker as valid confirmation only alongside confirmed `RUN_STATUS=ON`. Test fixtures reconstruct complete frames from the observed tuple in the captured frame envelope.
 2. **Changing target temperature:** Send `WARN_SET = <encoded_temp>` and `RUN_STATUS = 0x30`.
 3. **Changing fan speed:** Send `WIND_SET = <speed>` and `RUN_STATUS = 0x30`.
 4. **Toggling nanoeX (`F201`):**
    - While AC is ON (normal mode, including active Fan with `C401=01`): send `RUN_STATUS = 0x30`, `RUN_MODE = <current_mode>`, `NANOE = 2000` (or `0000` to turn off), `ALONE_NANOE = 00`. Keep the nanoeX feature switch available in ordinary Fan. Turning nanoeX OFF from this active state must not send `RUN_STATUS=31`.
    - While AC is OFF (turn ON standalone nanoeX): send `RUN_STATUS = 0x30`, `RUN_MODE = 0x45` (Fan), `NANOE = 2000`, `ALONE_NANOE = 01`.
-   - Turning OFF standalone nanoeX: send `RUN_STATUS = 0x31`, `RUN_MODE = 0x45`, `NANOE = 2000`, `ALONE_NANOE = 01` (hardware-verified on `CS-Y18KT10N`, issue #23: `F201=2000` and `C401=01` remain latched while `RUN_STATUS=31` and persist across reconnect; ordinary `RUN_STATUS=31` power-off from active standalone nanoeX produces the identical `A1` state).
+   - Turning OFF standalone nanoeX: send `RUN_STATUS = 0x31`, `RUN_MODE = 0x45`, `NANOE = 2000`, `ALONE_NANOE = 01` (hardware-verified on `CS-Y18KT10N`: `F201=2000` and `C401=01` remain latched while `RUN_STATUS=31` and persist across reconnect; ordinary `RUN_STATUS=31` power-off from active standalone nanoeX produces the identical `A1` state).
 5. **Enabling Powerful (`6F01`):** Set `RUN_MODE` (Cool or Heat), `WARN_SET`, `AUXILIARY_HEAT` (`00` for Cool, `01` for Heat), `ALONE_NANOE = 00`, `COLD_OR_HOT = 01`, `MOIST_COLD = 00`, `SLEEP = 00`, `RUN_STATUS = 30`.
 6. **Enabling Moist Cool (`6E01`):** Set `RUN_STATUS = 30`, `RUN_MODE = 42` (Cool), `MOIST_COLD = 01`, `COLD_OR_HOT = 00`, `SLEEP = 00`, `ALONE_NANOE = 00`, `WARN_SET = <cool_temp>`, `AUXILIARY_HEAT = 00`.
 7. **Enabling Sleep (`6D01`):** Requires AC ON. Set `SLEEP = 01`, `COLD_OR_HOT = 00`, `MOIST_COLD = 00`, `WIND_SET = 31` (VOL0), `RUN_STATUS = 30`, `ILLUMINATION = 01` (wire value for public panel OFF/dim).
@@ -315,7 +315,7 @@ tests/
 - **Fan modes (Long scale):** `auto` (`0x41`), `quiet` (`0x31`), `low` (`0x32`), `medium` (`0x34`), `high` (`0x36`), `turbo` (`0x37`). Map incoming `0x33` to `low` and `0x35` to `medium` (matching `deviceIndex.js`).
 - **Vertical swing modes (`F401`):** `auto` (`0x46`), `swing` (`0x47`), `pos_1` (`0x41`), `pos_2` (`0x44`), `pos_3` (`0x43`), `pos_4` (`0x45`), `pos_5` (`0x42`), `stop` (`0x40`).
 - **Horizontal swing modes (`0D01`):** `auto` (`0x40`), `swing` (`0x44`), `center` (`0x43`), `far_left` (`0x42`), `mid_left` (`0x6C`), `mid_right` (`0x57`), `far_right` (`0x41`), `wide` (`0x61`), `stop` (`0x45`).
-- **Optional external temperature sensor:** In OptionsFlow, let the user select an existing HA `sensor.*` entity (such as an Aqara room temperature sensor) and mirror its value into `current_temperature`.
+- **Optional external temperature sensor:** In OptionsFlow, allow selecting an existing HA `sensor.*` entity (such as a separate room temperature sensor) and mirror its value into `current_temperature` (not yet implemented).
 
 #### `switch` Entities (Capability-Gated)
 
@@ -335,7 +335,7 @@ Create switches dynamically from the decoded `0xB008` capability flags:
 
 ### ESPHome Bluetooth Proxy Configuration
 
-For rooms out of direct range of the Home Assistant host, deploy an ESP32 running ESPHome with `esp-idf` and active Bluetooth proxying:
+When an ESP32 Bluetooth proxy is used with Home Assistant, configure ESPHome with `esp-idf` and active Bluetooth proxying:
 
 ```yaml
 esp32:
@@ -353,9 +353,9 @@ bluetooth_proxy:
 
 ---
 
-## 7. Golden Test Fixtures (Captured Live on 2026-12-28)
+## 7. Golden Test Fixtures
 
-Use these exact byte sequences to unit-test `protocol.py` before deploying to Home Assistant.
+Use these exact byte sequences to unit-test `protocol.py`.
 
 ### Fixture 1: `B1` Identity Frame (`B8:12:DA:FA:44:CC`)
 
@@ -367,7 +367,7 @@ Use these exact byte sequences to unit-test `protocol.py` before deploying to Ho
 - **ASCII:** `0,83,228,46,0,0`
 - **Expected:** `circle_steps = 1`, `long_fan = True`, `supports_nanoe = True`, `supports_moist_cool = True`, `supports_powerful = True`, `supports_sleep = True`, `supports_self_clean = True`, `supports_illumination = True`, `supports_sterilization = True`, `supports_aux_heat = True`, `supports_fresh_air = False`
 
-### Fixture 3: `A1` Status Frame (Unit 1, `B8:12:DA:FA:44:CC`)
+### Fixture 3: `A1` Status Frame (`B8:12:DA:FA:44:CC`)
 
 - **Hex:**
   `a177158000013084000a2a00000b01000000000088000142a0000141b0000143b30001130d0101431201030000006b0101006c0101016d0101006e0101006f0101007f011443532d3234000053e42e0000000a000000000000c0010100c1010100c4010100c80103000168c90103000168f201022000f4010141`
@@ -378,20 +378,19 @@ Use these exact byte sequences to unit-test `protocol.py` before deploying to Ho
   - `vertical_vane = POS_1` (`0x41`), `horizontal_vane = CENTER` (`0x43`)
   - `fault_active = False` (`8800 = 0x42`), `error_code = "0000"`, `run_forbidden = 0`
 
-### Fixture 4: `A1` Status Frame (Unit 2, `B8:12:DA:FA:79:BB`)
+### Fixture 4: `A1` Status Frame (`B8:12:DA:FA:79:BB`)
 
 - Same as Fixture 3 except `B300 = 0x14` (20.0 °C) and `F401 = 0x42` (vertical `POS_5`).
 
 ---
 
-## 8. Hardware Verification Checklist (First-Run Tasks for Implementing Agent)
+## 8. Open Hardware Verification Items
 
-Before finalizing the integration, run a short live test script against one unit to verify the four items that were not exercised during read-only discovery:
+Items outside routine automated coverage:
 
-1. **Temperature write and discrepancy check:** During read-only capture, Unit 1 (`B8:12:DA:FA:44:CC`) reported `B300 = 0x13` (19 °C) and Unit 2 (`B8:12:DA:FA:79:BB`) reported `0x14` (20 °C) while the user believed one unit was set to 21 °C. Write `B300 = 0x15` (21 °C) to the test unit, check the physical unit display / WeChat mini app, and confirm the subsequent `A1` indication reports `0x15`. If there is any systematic offset in Heat mode or eco compensation, document and handle it before release.
-2. **Optional silent writes:** Test whether omitting the trailing `D000 01 41` buzzer TLV still applies the command without beeping.
-3. **Concurrent WeChat app behavior:** Confirm how the BLE peripheral behaves when the WeChat mini app connects while Home Assistant is polling (expect transient connection refusal, handled gracefully by retries without marking entities permanently unavailable).
-4. **ESPHome Bluetooth proxy test:** Validate `establish_connection` + `start_notify` + `read_gatt_char(0xB008)` + `write_gatt_char(0xB006)` through an active ESPHome proxy on `esp-idf` to confirm indication delivery and GATT MTU handling for 122-byte `0xA1` frames.
+1. **Silent writes (no buzzer):** Verify on target hardware whether omitting the trailing `D000 01 41` buzzer TLV applies commands silently without side effects.
+2. **Physical display vs. `B300` readback:** Confirm whether any mode (such as Heat eco compensation) introduces a discrepancy between raw `B300` readback and the unit's physical display.
+3. **Unimplemented special modes & timers:** See [`docs/unimplemented-features.md`](unimplemented-features.md).
 
 ---
 
