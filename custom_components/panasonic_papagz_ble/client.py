@@ -153,7 +153,7 @@ class PapagzClient:
         expected_identity: Identity | None = None,
         connect_timeout: float = 15.0,
         gatt_operation_timeout: float | None = None,
-        teardown_timeout: float = 5.0,
+        teardown_timeout: float = 10.0,
         indication_timeout: float = 5.0,
         command_setup_attempts: int = 2,
         session_linger_seconds: float = 0.0,
@@ -258,16 +258,17 @@ class PapagzClient:
         if transport is None:
             return
         if notify_started:
+            stop_notify_timeout = min(self._teardown_timeout, 2.0)
             try:
                 await asyncio.wait_for(
                     transport.stop_notify(INDICATE_CHARACTERISTIC_UUID),
-                    timeout=self._teardown_timeout,
+                    timeout=stop_notify_timeout,
                 )
             except TimeoutError:
                 _LOGGER.debug(
                     "PAPAGZ notification teardown timed out for %s after %gs",
                     self.address,
-                    self._teardown_timeout,
+                    stop_notify_timeout,
                 )
             except Exception as exc:  # diagnostics must not mask the transaction result
                 _LOGGER.debug(
