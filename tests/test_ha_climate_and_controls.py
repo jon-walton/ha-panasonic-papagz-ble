@@ -3995,6 +3995,40 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(timer_off_switch.is_on)
         self.assertEqual(timer_off_minutes.native_value, 30.0)
 
+        # Disabling timer-off succeeds even if power changed externally since last poll
+        stale_power_on_with_timer_off = A1.replace(
+            bytes.fromhex("c90103000168"), bytes.fromhex("c9010301001e")
+        )
+        unit_actually_off_timer_disabled = stale_power_on_with_timer_off.replace(
+            bytes.fromhex("80000130"), bytes.fromhex("80000131")
+        ).replace(
+            bytes.fromhex("c9010301001e"), bytes.fromhex("c9010300001e")
+        )
+        stale_transport = ControlGatt(
+            initial_state=stale_power_on_with_timer_off,
+            confirmations=(unit_actually_off_timer_disabled,),
+            realistic_16_prop=True,
+        )
+        stale_coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            command_coalesce_delay=0.0,
+            beep_on_command=True,
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(stale_transport),
+                indication_timeout=0.01,
+            ),
+        )
+        await stale_coordinator.async_refresh()
+        stale_timer_off_switch = PAPAGZTimerOffSwitch(stale_coordinator)
+        self.assertTrue(stale_timer_off_switch.is_on)
+
+        await stale_timer_off_switch.async_turn_off()
+        self.assertFalse(stale_timer_off_switch.is_on)
+        self.assertFalse(stale_coordinator.data.state.power)
+
     async def test_run_forbidden_binary_sensor_reflects_confirmed_8400_flag(self) -> None:
         forbidden_a1 = A1.replace(
             bytes.fromhex("84000a2a00000b010000000000"),

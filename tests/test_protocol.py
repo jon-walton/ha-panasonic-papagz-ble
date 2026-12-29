@@ -1048,7 +1048,7 @@ class CommandPlanningTests(unittest.TestCase):
             beep=True,
         )
         self.assertEqual(enable_on_beep.frame.hex(), "a00a02c80103010168d0000141")
-        self.assertEqual(enable_on_beep.expected.power, True)
+        self.assertIsNone(enable_on_beep.expected.power)
         self.assertEqual(enable_on_beep.expected.timer_on_enabled, True)
         self.assertEqual(enable_on_beep.expected.timer_on_minutes, 360)
         self.assertEqual(enable_on_beep.readback_epcs, frozenset({0xC801}))
@@ -1060,7 +1060,7 @@ class CommandPlanningTests(unittest.TestCase):
             beep=False,
         )
         self.assertEqual(set_off_60_silent.frame.hex(), "a00601c9010301003c")
-        self.assertEqual(set_off_60_silent.expected.power, True)
+        self.assertIsNone(set_off_60_silent.expected.power)
         self.assertEqual(set_off_60_silent.expected.timer_off_enabled, True)
         self.assertEqual(set_off_60_silent.expected.timer_off_minutes, 60)
         self.assertEqual(set_off_60_silent.readback_epcs, frozenset({0xC901}))

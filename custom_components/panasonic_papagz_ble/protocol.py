@@ -1628,10 +1628,6 @@ def _encode_resolved_command(
             or ctx.parsed_horizontal is not None
             or intent.illumination is not None
             or intent.aux_heat is not None
-            or intent.timer_on_enabled is not None
-            or intent.timer_on_minutes is not None
-            or intent.timer_off_enabled is not None
-            or intent.timer_off_minutes is not None
         ):
             expected_power = confirmed_power
 
