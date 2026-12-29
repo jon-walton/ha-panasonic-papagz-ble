@@ -15,7 +15,7 @@ If either is absent, proceed silently. The domain-modeling skill creates documen
 /
 ├── CONTEXT.md
 ├── docs/adr/
-└── src/
+└── custom_components/panasonic_papagz_ble/
 ```
 
 ## Use the glossary's vocabulary
