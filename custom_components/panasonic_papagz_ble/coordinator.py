@@ -166,6 +166,7 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
         self._command_flush_task: asyncio.Task[None] | None = None
         self._transaction_lock = asyncio.Lock()
         self._consecutive_transaction_failures = 0
+        self._last_failure_reason: str | None = None
         self._pending_confirmation: CommandIntent | None = None
         self._latest_confirmed_snapshot: AirConditionerSnapshot | None = None
         self.initial_refresh_task: asyncio.Task[None] | None = None
@@ -225,32 +226,69 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
                 value.hex().upper(),
             )
 
-    def _record_permanent_transaction_failure(self) -> None:
+    @staticmethod
+    def _state_summary(state: Any) -> str:
+        parts = [
+            f"power={state.power}",
+            f"mode={state.mode}",
+            f"temp={state.target_temperature}",
+            f"fan={state.fan}",
+            f"error={state.error_code}",
+        ]
+        if state.preset_mode and str(state.preset_mode) != "none":
+            parts.append(f"preset={state.preset_mode}")
+        if state.self_clean:
+            parts.append("self_clean=True")
+        return ", ".join(parts)
+
+    def _record_permanent_transaction_failure(
+        self, exc: Exception | None = None
+    ) -> None:
         """Make deterministic route/protocol failures immediately unavailable."""
 
+        reason = str(exc) if exc is not None else None
+        self._last_failure_reason = reason
         was_available = self.available
         self._consecutive_transaction_failures = max(
             3, self._consecutive_transaction_failures
         )
         if was_available:
             _LOGGER.warning(
-                "PAPAGZ %s is unavailable after a deterministic route or capability failure",
+                "PAPAGZ %s is unavailable after a deterministic route or capability failure%s",
                 self.address,
+                f": {reason}" if reason else "",
             )
             update_listeners = getattr(self, "async_update_listeners", None)
             if callable(update_listeners):
                 update_listeners()
 
-    def _record_transaction_failure(self) -> None:
+    def _record_transaction_failure(self, exc: Exception | None = None) -> None:
         self._consecutive_transaction_failures += 1
-        if self._consecutive_transaction_failures == 3:
+        reason = str(exc) if exc is not None else None
+        if self._consecutive_transaction_failures < 3:
             _LOGGER.warning(
-                "PAPAGZ %s is unavailable after three consecutive transaction failures",
+                "PAPAGZ %s transaction failure (%d/3)%s",
                 self.address,
+                self._consecutive_transaction_failures,
+                f": {reason}" if reason else "",
+            )
+        elif self._consecutive_transaction_failures == 3:
+            _LOGGER.warning(
+                "PAPAGZ %s is unavailable after three consecutive transaction failures%s",
+                self.address,
+                f" (latest: {reason})" if reason else "",
             )
             update_listeners = getattr(self, "async_update_listeners", None)
             if callable(update_listeners):
                 update_listeners()
+        elif reason and reason != self._last_failure_reason:
+            _LOGGER.warning(
+                "PAPAGZ %s failure mode changed while unavailable (attempt %d): %s",
+                self.address,
+                self._consecutive_transaction_failures,
+                reason,
+            )
+        self._last_failure_reason = reason
 
     def _set_poll_interval_from_state(self, state: Any) -> None:
         interval = timedelta(seconds=60 if state.power else 300)
@@ -261,10 +299,11 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
             self.update_interval = interval
 
     def _record_transaction_success(
-        self, snapshot: AirConditionerSnapshot
+        self, snapshot: AirConditionerSnapshot, *, from_poll: bool = False
     ) -> AirConditionerSnapshot:
         previous_failures = self._consecutive_transaction_failures
         self._consecutive_transaction_failures = 0
+        self._last_failure_reason = None
         previous_snapshot = self._latest_confirmed_snapshot or self.data
         previous_state = previous_snapshot.state if previous_snapshot else None
         snapshot = replace(
@@ -275,8 +314,10 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
         self.identity = snapshot.identity
         self._log_novel_protocol_values(snapshot)
         self._set_poll_interval_from_state(snapshot.state)
+        reconciled_pending = False
         if self._pending_confirmation is not None:
             if self._pending_confirmation.matches(snapshot.state):
+                reconciled_pending = True
                 self._record_command_confirmation(
                     CommandConfirmationStatus.CONFIRMED_BY_LATER_POLL,
                     self._pending_confirmation,
@@ -287,11 +328,31 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
                     self.address,
                 )
             self._pending_confirmation = None
-        if previous_failures:
+        if previous_failures >= 3:
+            _LOGGER.warning(
+                "PAPAGZ %s successful recovery after %d consecutive transaction failure(s) (%s)",
+                self.address,
+                previous_failures,
+                self._state_summary(snapshot.state),
+            )
+        elif previous_failures:
             _LOGGER.info(
                 "PAPAGZ %s successful recovery after %d consecutive transaction failure(s)",
                 self.address,
                 previous_failures,
+            )
+        elif (
+            from_poll
+            and not reconciled_pending
+            and previous_state is not None
+            and self._state_summary(previous_state)
+            != self._state_summary(snapshot.state)
+        ):
+            _LOGGER.info(
+                "PAPAGZ %s state changed externally on poll: %s -> %s",
+                self.address,
+                self._state_summary(previous_state),
+                self._state_summary(snapshot.state),
             )
         return snapshot
 
@@ -369,9 +430,9 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
                             exc,
                             (IdentityMismatchError, UnsupportedTemperatureStepError),
                         ):
-                            self._record_permanent_transaction_failure()
+                            self._record_permanent_transaction_failure(exc)
                         elif not isinstance(exc, UnconfirmedWriteError):
-                            self._record_transaction_failure()
+                            self._record_transaction_failure(exc)
                         self._record_command_confirmation(
                             (
                                 CommandConfirmationStatus.UNCONFIRMED
@@ -584,16 +645,16 @@ class PAPAGZCoordinator(DataUpdateCoordinator[AirConditionerSnapshot]):
                     capabilities=snapshot.capabilities,
                     expected_identity=self._expected_identity,
                 )
-                snapshot = self._record_transaction_success(snapshot)
+                snapshot = self._record_transaction_success(snapshot, from_poll=True)
         except (IdentityMismatchError, UnsupportedTemperatureStepError) as exc:
-            self._record_permanent_transaction_failure()
+            self._record_permanent_transaction_failure(exc)
             raise UpdateFailed(str(exc)) from None
         except (OSError, TimeoutError, ProtocolError, PapagzClientError) as exc:
-            self._record_transaction_failure()
+            self._record_transaction_failure(exc)
             raise UpdateFailed(str(exc)) from exc
         except Exception as exc:
             # bleak-retry-connector exceptions do not share a portable base type.
             # They are still update failures rather than optimistic state.
-            self._record_transaction_failure()
+            self._record_transaction_failure(exc)
             raise UpdateFailed(f"PAPAGZ GATT transaction failed: {exc}") from exc
         return snapshot

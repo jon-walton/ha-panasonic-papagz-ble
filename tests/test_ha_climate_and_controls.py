@@ -2312,6 +2312,99 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(entity.available)
         self.assertTrue(any("successful recovery" in message for message in logs.output))
 
+    async def test_poll_failure_transitions_and_recovery_log_at_warning_without_spam(
+        self,
+    ) -> None:
+        class FailingReadTransport(DiscoveryGatt):
+            async def read_gatt_char(self, uuid):
+                raise RuntimeError("GATT Protocol Error: Unlikely Error")
+
+        empty_a1 = bytes.fromhex("a10000")
+        transports = iter(
+            (
+                DiscoveryGatt((B1, A1)),
+                FailingReadTransport((B1, A1)),
+                DiscoveryGatt((B1, empty_a1)),
+                DiscoveryGatt((B1, empty_a1)),
+                DiscoveryGatt((B1, empty_a1)),
+                RuntimeError("connect timed out"),
+                DiscoveryGatt((B1, A1)),
+            )
+        )
+
+        async def connector(*_args, **_kwargs):
+            outcome = next(transports)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-one",
+            client=PapagzClient(
+                address="address-one",
+                ble_device=object(),
+                connector=connector,
+                indication_timeout=0.01,
+            ),
+        )
+        await coordinator.async_refresh()
+
+        logger_name = "custom_components.panasonic_papagz_ble.coordinator"
+        with self.assertLogs(logger_name, level="WARNING") as fail1_logs:
+            with self.assertRaises(RuntimeError):
+                await coordinator.async_refresh()
+        self.assertTrue(
+            any("(1/3)" in m and "0xB008 read failed" in m for m in fail1_logs.output)
+        )
+
+        with self.assertLogs(logger_name, level="WARNING") as fail2_logs:
+            with self.assertRaises(RuntimeError):
+                await coordinator.async_refresh()
+        self.assertTrue(
+            any("(2/3)" in m and "A10000" in m for m in fail2_logs.output)
+        )
+
+        with self.assertLogs(logger_name, level="WARNING") as fail3_logs:
+            with self.assertRaises(RuntimeError):
+                await coordinator.async_refresh()
+        self.assertTrue(
+            any(
+                "unavailable after three consecutive transaction failures" in m
+                and "A10000" in m
+                for m in fail3_logs.output
+            )
+        )
+
+        # Identical failure while already unavailable does not spam WARNING logs
+        with self.assertNoLogs(logger_name, level="WARNING"):
+            with self.assertRaises(RuntimeError):
+                await coordinator.async_refresh()
+
+        # Changing failure mode while unavailable logs once at WARNING
+        with self.assertLogs(logger_name, level="WARNING") as changed_logs:
+            with self.assertRaises(RuntimeError):
+                await coordinator.async_refresh()
+        self.assertTrue(
+            any(
+                "failure mode changed while unavailable (attempt 5)" in m
+                and "connect timed out" in m
+                for m in changed_logs.output
+            )
+        )
+
+        # Recovery from unavailable logs at WARNING with the recovered state summary
+        with self.assertLogs(logger_name, level="WARNING") as recovery_logs:
+            await coordinator.async_refresh()
+        self.assertTrue(
+            any(
+                "successful recovery after 5 consecutive transaction failure(s)" in m
+                and "power=True" in m
+                and "mode=heat" in m
+                for m in recovery_logs.output
+            )
+        )
+
     async def test_poll_schedule_follows_confirmed_power_and_command_readback_resets_it(self) -> None:
         initial = DiscoveryGatt((B1, A1))
         confirmation = ControlGatt(initial_state=A1, confirmations=(A1_OFF,))

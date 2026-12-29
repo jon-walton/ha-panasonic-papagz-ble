@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import Any
 
 from .const import INDICATE_CHARACTERISTIC_UUID
@@ -15,6 +16,9 @@ from .protocol import (
     decode_confirmed_state,
     decode_identity,
 )
+
+_LOGGER = logging.getLogger(__name__)
+_MAX_CAPTURED_DIAGNOSTIC_FRAMES = 8
 
 
 class PapagzIndicationCollection:
@@ -36,6 +40,8 @@ class PapagzIndicationCollection:
         self.saw_unmatched_state = False
         self.a1_frame_count = 0
         self.incomplete_a1_count = 0
+        self.incomplete_a1_frames: list[bytes] = []
+        self.unexpected_frames: list[bytes] = []
         self.last_unmatched_reasons: tuple[str, ...] = ()
         self.protocol_error: ProtocolError | None = None
         self.complete = asyncio.Event()
@@ -58,6 +64,8 @@ class PapagzIndicationCollection:
         self.saw_unmatched_state = False
         self.a1_frame_count = 0
         self.incomplete_a1_count = 0
+        self.incomplete_a1_frames = []
+        self.unexpected_frames = []
         self.last_unmatched_reasons = ()
         self.protocol_error = None
         self.complete = asyncio.Event()
@@ -87,9 +95,26 @@ class PapagzIndicationCollection:
                     else:
                         self.saw_unmatched_state = True
                         self.last_unmatched_reasons = tuple(mismatches)
-        except IncompleteStateError:
+            else:
+                if len(self.unexpected_frames) < _MAX_CAPTURED_DIAGNOSTIC_FRAMES:
+                    self.unexpected_frames.append(raw)
+                _LOGGER.debug(
+                    "PAPAGZ ignored 0x%02X indication (%d bytes): %s",
+                    raw[0],
+                    len(raw),
+                    raw.hex().upper(),
+                )
+        except IncompleteStateError as exc:
             if raw[0] == 0xA1:
                 self.incomplete_a1_count += 1
+                if len(self.incomplete_a1_frames) < _MAX_CAPTURED_DIAGNOSTIC_FRAMES:
+                    self.incomplete_a1_frames.append(raw)
+                _LOGGER.debug(
+                    "PAPAGZ received incomplete A1 frame (%d bytes, %s): %s",
+                    len(raw),
+                    exc,
+                    raw.hex().upper(),
+                )
             return
         except ProtocolError as exc:
             self.protocol_error = exc
@@ -101,7 +126,7 @@ class PapagzIndicationCollection:
         ):
             self.complete.set()
 
-    def describe_timeout(self, timeout: float) -> str:
+    def describe_timeout(self, timeout: float, *, phase: str = "post-write") -> str:
         """Summarize why confirmation timed out for logs and service errors."""
 
         if self.last_unmatched_reasons:
@@ -111,11 +136,25 @@ class PapagzIndicationCollection:
                 f"none matched: {reasons}"
             )
         if self.incomplete_a1_count > 0:
+            samples = ", ".join(
+                dict.fromkeys(
+                    frame.hex().upper() for frame in self.incomplete_a1_frames
+                )
+            )
+            sample_suffix = f" ({samples})" if samples else ""
             return (
                 f"received {self.incomplete_a1_count} incomplete A1 fragment(s) "
-                f"within {timeout:g}s without a complete state"
+                f"within {timeout:g}s without a complete state{sample_suffix}"
             )
-        return f"no post-write A1 indication arrived within {timeout:g}s"
+        if self.unexpected_frames:
+            samples = ", ".join(
+                dict.fromkeys(frame.hex().upper() for frame in self.unexpected_frames)
+            )
+            return (
+                f"no {phase} A1 indication arrived within {timeout:g}s "
+                f"(received non-state indication(s): {samples})"
+            )
+        return f"no {phase} A1 indication arrived within {timeout:g}s"
 
     async def wait(self, timeout: float) -> None:
         """Wait for the collection boundary, propagating the standard timeout."""

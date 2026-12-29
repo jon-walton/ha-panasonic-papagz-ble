@@ -970,6 +970,31 @@ class PapagzClientTests(unittest.IsolatedAsyncioTestCase):
                 expected=CommandIntent(power=True),
             )
 
+    async def test_initial_state_timeout_reports_incomplete_a1_hex_frames_and_debug_logs(
+        self,
+    ) -> None:
+        empty_a1 = bytes.fromhex("a10000")
+        client = PapagzClient(
+            address="route-address",
+            ble_device=object(),
+            connector=lambda *_args, **_kwargs: _resolved(
+                FakeGattTransport(frames=(B1, empty_a1))
+            ),
+            indication_timeout=0.01,
+        )
+
+        with self.assertLogs(
+            "custom_components.panasonic_papagz_ble.indication", level="DEBUG"
+        ) as logs:
+            with self.assertRaises(MissingStateError) as raised:
+                await client.async_read_snapshot()
+
+        message = str(raised.exception)
+        self.assertIn("initial A1", message)
+        self.assertIn("1 incomplete A1 fragment(s)", message)
+        self.assertIn("A10000", message)
+        self.assertTrue(any("A10000" in entry for entry in logs.output))
+
 
 async def _resolved(value):
     return value

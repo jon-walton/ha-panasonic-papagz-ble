@@ -393,11 +393,30 @@ class PapagzClient:
                 await collection.wait(self._indication_timeout)
             except TimeoutError:
                 if collection.identity is None:
+                    detail = (
+                        f" ({collection.describe_timeout(self._indication_timeout, phase='initial')})"
+                        if (
+                            collection.incomplete_a1_count > 0
+                            or collection.a1_frame_count > 0
+                            or collection.unexpected_frames
+                        )
+                        else ""
+                    )
                     raise MissingIdentityError(
                         "timed out waiting for the initial B1 DevID identity indication"
+                        f"{detail}"
                     ) from None
+                detail = (
+                    f" ({collection.describe_timeout(self._indication_timeout, phase='initial')})"
+                    if (
+                        collection.incomplete_a1_count > 0
+                        or collection.unexpected_frames
+                    )
+                    else ""
+                )
                 raise MissingStateError(
                     "timed out waiting for the initial A1 confirmed-state indication"
+                    f"{detail}"
                 ) from None
             if collection.protocol_error is not None:
                 raise collection.protocol_error
