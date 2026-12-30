@@ -104,6 +104,12 @@ def _route_transaction_lock(hass: Any | None, address: str) -> asyncio.Lock:
     return locks.setdefault(address, asyncio.Lock())
 
 
+def _is_missing_characteristic_error(exc: BaseException) -> bool:
+    """Return whether a GATT exception indicates a stale or missing service cache."""
+
+    return "not found" in str(exc).lower()
+
+
 def validate_route(
     *,
     identity: Identity,
@@ -176,6 +182,7 @@ class PapagzClient:
         self._active_session: _InitialSession | None = None
         self._linger_task: asyncio.Task[None] | None = None
         self._last_disconnect_at: float | None = None
+        self._refresh_services_cache = False
 
     def _validate_route(
         self,
@@ -223,11 +230,25 @@ class PapagzClient:
                 return await connected if inspect.isawaitable(connected) else connected
             try:
                 from bleak import BleakClient
+                import bleak_retry_connector
                 from bleak_retry_connector import establish_connection
             except ImportError as exc:  # pragma: no cover - manifest installs this
                 raise GattTransportError(
                     "the bleak-retry-connector requirement is unavailable"
                 ) from exc
+            if self._refresh_services_cache:
+                clear_cache = getattr(bleak_retry_connector, "clear_cache", None)
+                if callable(clear_cache):
+                    try:
+                        cleared = clear_cache(self.address)
+                        if inspect.isawaitable(cleared):
+                            await cleared
+                    except Exception as exc:
+                        _LOGGER.debug(
+                            "PAPAGZ GATT cache clear failed for %s: %s",
+                            self.address,
+                            exc,
+                        )
             name = getattr(ble_device, "name", None) or self.address
             ble_device_callback = (
                 (lambda: self._resolve_ble_device())
@@ -242,11 +263,13 @@ class PapagzClient:
                 max_attempts=3,
                 ble_device_callback=ble_device_callback,
                 timeout=self._connect_timeout,
+                use_services_cache=not self._refresh_services_cache,
             )
 
         try:
             return await asyncio.wait_for(connect(), timeout=self._connect_timeout)
         except TimeoutError:
+            self._refresh_services_cache = True
             raise GattTransportError(
                 f"PAPAGZ GATT connection to {self.address} timed out after "
                 f"{self._connect_timeout:g}s"
@@ -369,6 +392,8 @@ class PapagzClient:
             except (PapagzClientError, ProtocolError, asyncio.CancelledError):
                 raise
             except Exception as exc:
+                if _is_missing_characteristic_error(exc):
+                    self._refresh_services_cache = True
                 raise GattTransportError(
                     f"PAPAGZ GATT start_notify failed for {self.address}: {exc}"
                 ) from exc
@@ -386,9 +411,12 @@ class PapagzClient:
             except (PapagzClientError, ProtocolError, asyncio.CancelledError):
                 raise
             except Exception as exc:
+                if _is_missing_characteristic_error(exc):
+                    self._refresh_services_cache = True
                 raise GattTransportError(
                     f"PAPAGZ GATT 0xB008 read failed for {self.address}: {exc}"
                 ) from exc
+            self._refresh_services_cache = False
             capabilities = decode_capabilities(capability_bytes)
             try:
                 await collection.wait(self._indication_timeout)
@@ -562,6 +590,8 @@ class PapagzClient:
                             write_attempted=True,
                         ) from None
                 except Exception as exc:
+                    if _is_missing_characteristic_error(exc):
+                        self._refresh_services_cache = True
                     _LOGGER.warning(
                         "PAPAGZ GATT failure for %s while writing command: %s",
                         self.address,
@@ -711,23 +741,37 @@ class PapagzClient:
 
         self._cancel_linger_task()
         await self._close_active_session_unlocked()
-        try:
-            session = await self._connect_and_read_initial_state(
-                ble_device=ble_device,
-                expected_identity=expected_identity,
-            )
-        except (PapagzClientError, ProtocolError):
-            raise
-        except Exception as exc:
-            _LOGGER.warning(
-                "PAPAGZ GATT failure for %s during %s setup: %s",
-                self.address,
-                context,
-                exc,
-            )
-            raise GattTransportError(
-                f"PAPAGZ GATT {context} failed for {self.address}: {exc}"
-            ) from exc
+        for attempt in range(2):
+            try:
+                session = await self._connect_and_read_initial_state(
+                    ble_device=ble_device,
+                    expected_identity=expected_identity,
+                )
+                break
+            except GattTransportError as exc:
+                if attempt == 0 and _is_missing_characteristic_error(exc):
+                    _LOGGER.warning(
+                        "PAPAGZ GATT service cache appears stale for %s during %s; "
+                        "retrying once with fresh service discovery: %s",
+                        self.address,
+                        context,
+                        exc,
+                    )
+                    self._refresh_services_cache = True
+                    continue
+                raise
+            except (PapagzClientError, ProtocolError):
+                raise
+            except Exception as exc:
+                _LOGGER.warning(
+                    "PAPAGZ GATT failure for %s during %s setup: %s",
+                    self.address,
+                    context,
+                    exc,
+                )
+                raise GattTransportError(
+                    f"PAPAGZ GATT {context} failed for {self.address}: {exc}"
+                ) from exc
 
         try:
             assert session.collection.identity is not None

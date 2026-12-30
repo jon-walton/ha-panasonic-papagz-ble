@@ -1,5 +1,8 @@
 import asyncio
+import sys
+from types import ModuleType
 import unittest
+from unittest.mock import patch
 
 from custom_components.panasonic_papagz_ble.client import (
     GattTransportError,
@@ -1026,6 +1029,75 @@ class PapagzClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(state.power, True)
         self.assertEqual(state.mode, HvacMode.HEAT)
         self.assertIsNone(state.aux_heat)
+
+    async def test_poll_retries_with_fresh_services_cache_when_characteristic_missing(
+        self,
+    ) -> None:
+        class MissingCharacteristicGatt(FakeGattTransport):
+            async def start_notify(self, uuid, callback) -> None:
+                raise RuntimeError(
+                    f"Characteristic {uuid} was not found!"
+                )
+
+        use_cache_flags: list[bool] = []
+        transports = iter(
+            (
+                MissingCharacteristicGatt(frames=(B1, A1)),
+                FakeGattTransport(frames=(B1, A1)),
+                TimeoutError(),
+                FakeGattTransport(frames=(B1, A1)),
+            )
+        )
+
+        async def fake_establish_connection(
+            _client_class,
+            _device,
+            _name,
+            *,
+            use_services_cache=True,
+            **_kwargs,
+        ):
+            use_cache_flags.append(use_services_cache)
+            outcome = next(transports)
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return outcome
+
+        cleared_addresses: list[str] = []
+
+        async def fake_clear_cache(address: str) -> bool:
+            cleared_addresses.append(address)
+            return True
+
+        fake_bleak = ModuleType("bleak")
+        fake_bleak.BleakClient = object
+        fake_brc = ModuleType("bleak_retry_connector")
+        fake_brc.establish_connection = fake_establish_connection
+        fake_brc.clear_cache = fake_clear_cache
+
+        client = PapagzClient(
+            address="route-address",
+            ble_device=object(),
+            indication_timeout=0.01,
+        )
+
+        with patch.dict(
+            sys.modules,
+            {"bleak": fake_bleak, "bleak_retry_connector": fake_brc},
+        ):
+            # Poll 1 hits stale service cache -> immediately retries with use_services_cache=False
+            snapshot = await client.async_read_snapshot()
+            self.assertEqual(snapshot.state.target_temperature, 19.0)
+            self.assertEqual(use_cache_flags, [True, False])
+            self.assertEqual(cleared_addresses, ["route-address"])
+
+            # Poll 2 connects with timeout -> subsequent Poll 3 also clears cache (use_services_cache=False)
+            with self.assertRaises(GattTransportError):
+                await client.async_read_snapshot()
+            snapshot_after_timeout = await client.async_read_snapshot()
+            self.assertEqual(snapshot_after_timeout.state.target_temperature, 19.0)
+            self.assertEqual(use_cache_flags, [True, False, True, False])
+            self.assertEqual(cleared_addresses, ["route-address", "route-address"])
 
 
 async def _resolved(value):
