@@ -3450,7 +3450,7 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(manifest["domain"], "panasonic_papagz_ble")
         self.assertEqual(manifest["name"], "Panasonic PAPAGZ BLE")
-        self.assertEqual(manifest["version"], "0.2.1")
+        self.assertEqual(manifest["version"], "0.3.0")
         self.assertEqual(manifest["integration_type"], "device")
         self.assertTrue(manifest["config_flow"])
         self.assertEqual(manifest["dependencies"], ["bluetooth", "bluetooth_adapters"])
