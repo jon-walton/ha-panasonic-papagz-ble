@@ -167,6 +167,15 @@ A command whose full pre-write `A1` already exactly matches the requested state 
 - **Automatic completion**: Turns off silently (no beep), turns off the cleaning light, clears `1201` to `000000` in `A1`, and leaves `8000=31` (`power=False`).
 - **Entity conclusion**: `1201` has a verified read/write/cancel/completion lifecycle on `CS-Y18KT10N` and is suitable for a capability-gated `switch` entity (`X2[5]` / `supports_self_clean`).
 
+**Hardware-verified `CS-EJ27FS10N` (`32,18,8,6,0,0`):**
+
+- **Capabilities & `0x7F01`**: `b0 = 00100000` (`X0[0] = 1`, `1.0 °C` step, 6-step Long fan scale), `b1 = 00010010` (`X1[0] = 00`, `X1[1] = 01`, `nanoeX = 1`), `b2 = 00001000` (`X2[4] = 1` Internal Drying, `X2[5] = 0`), `b3 = 00000110` (`Aux Heat = 1`, `Relative Timers = 1`), `b4 = 0`, `b5 = 0`. `0x7F01` mirrors the 6 capability octets after ASCII `CS-23\x01`.
+- **HVAC & fan modes**: All 5 HVAC modes (`auto`, `cool`, `heat`, `dry`, `fan_only`) and all 6 Long-scale fan speeds (`auto`, `quiet`, `low`, `medium`, `high`, `turbo`) are accepted and confirmed in `0xA1`.
+- **Vanes (`0xF401`, `0x0D01`)**: `0xF401` accepts `auto` (`0x46`) and `pos_1..pos_5` (`0x41..0x45`) while ignoring `swing` (`0x47`) and `stop` (`0x40`). `0x0D01` accepts `auto` (`0x40`), `center` (`0x43`), `far_left` (`0x42`), `mid_left` (`0x6C`), `mid_right` (`0x57`), and `far_right` (`0x41`) while ignoring `swing` (`0x44`), `wide` (`0x61`), and `stop` (`0x45`).
+- **Internal Drying (`0x1201`, `X2[4]=1`)**: Shares the `0x1201` (`000001` / `000000`) start, cancel, and `8000=30` power-on cancellation lifecycle verified on `CS-Y18KT10N`.
+- **Unsupported features**: `0x6F01` (Powerful), `0x6E01` (Moist Cool), and `0xC101` (Panel Illumination) writes are ignored by firmware.
+- **Post-write indications**: Commands typically emit an initial `0xA1` (~0.1–0.3 s) carrying pre-update state followed by the confirmed `0xA1` (~0.6–1.5 s).
+
 **Hardware-verified relative timers (`C801` / `C901`) (`CS-Y18KT10N`, `X3[6:8]="10"`):**
 
 - **Wire format**: 3 bytes `<enable:1> <minutes_uint16_be:2>` (`0x01` = enabled, `0x00` = disabled; e.g., `01003c` = enabled, 60 minutes; `000168` = disabled, 360 minutes).

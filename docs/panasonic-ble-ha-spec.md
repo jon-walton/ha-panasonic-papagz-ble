@@ -251,6 +251,14 @@ Split the `0xB008` ASCII string by `,` into 6 integers `I[0..5]`. Convert `I[0..
 - `X3 = 00101110`: **Panel Illumination (`C101`)**, **Sterilization (`6B01`)**, **Auxiliary Heat (`6C01`)**, and Timers supported; no `LED_SET`, no Oxygen, no Voice.
 - `X4 = 00000000`: No UVC, no Long Distance, no AI Sleep, no Scene Dehumidify.
 
+### Decoded Capabilities for `CS-EJ27FS10N` (`32,18,8,6,0,0`)
+
+- `X0 = 00100000`: Cabinet/floor-standing vane profile (`X0[0] = 1`), 1 °C temperature steps (`circleSteps = 1`), 6-step fan scale (Auto + VOL0..VOL4).
+- `X1 = 00010010`: Vertical multi-position (`X1[0] = "00"`, `auto` and `pos_1..pos_5`; no `swing` or `stop`), Horizontal multi-position (`X1[1] = "01"`, `auto`, `center`, `far_left`, `mid_left`, `mid_right`, `far_right`; no `swing`, `wide`, or `stop`), no ERV/fresh air, **nanoeX supported**, no Moist Cool.
+- `X2 = 00001000`: **Internal Drying (`1201`, `X2[4] = 1`)** supported (`X2[5] = 0`); no Strong Cool, no Strong Heat, no Sleep, no Away Dry.
+- `X3 = 00000110`: **Auxiliary Heat (`6C01`)** and **Relative Timers (`C801`/`C901`)** supported; no Panel Illumination, no Sterilization, no `LED_SET`, no Oxygen, no Voice.
+- `X4 = 00000000`: No UVC, no Long Distance, no AI Sleep, no Scene Dehumidify.
+
 ---
 
 ## 6. Home Assistant Custom Integration Architecture
@@ -323,7 +331,7 @@ Create switches dynamically from the decoded `0xB008` capability flags:
 
 - `nanoeX` (`X1[3] == "1"`): reads `F201 == 0x2000`, writes compound `F201` + `C401` payload.
 - `Auxiliary Heat` (`X3[5] == "1"`): reads/writes `6C01`; disable or reject when `RUN_MODE != HEAT`.
-- `Internal Self-Clean` (`X2[5] == "1"`): reads/writes 3-byte `1201` (`000001` / `000000`).
+- `Internal Self-Clean` (`X2[5] == "1"`) or `Internal Drying` (`X2[4] == "1"`): reads/writes 3-byte `1201` (`000001` / `000000`).
 - `Panel Illumination` (`X3[2] == "1"`): reads/writes `C101` (or `1401` if `X3[0] == "1"`).
 - `Power-on timer` / `Power-off timer` (`X3[6] == "1"`): reads/writes 3-byte `C801` / `C901` (`<enable:1><minutes_uint16_be:2>`), paired with `number` duration entities (`1..1440` minutes).
 

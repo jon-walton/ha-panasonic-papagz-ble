@@ -41,14 +41,14 @@ cp .env.example .env
 ./scripts/deploy-to-home-assistant.sh
 ```
 
-如果 `.env` 缺失、配置项为空或不安全、`ssh`/`rsync` 不可用，或继承的环境变量可能提供回退主机，该脚本会在执行 SSH 或 rsync 之前直接失败退出。脚本使用非交互式的现有 SSH 认证方式，并仅将 `custom_components/panasonic_papagz_ble/` 同步到已配置的 `custom_components` 目录。`--delete` 仅作用于这一个集成目标目录内部。
+如果 `.env` 缺失、配置项为空或不安全、`ssh`/`scp` 不可用，或继承的环境变量可能提供回退主机，该脚本会在执行 SSH 或 scp 之前直接失败退出。脚本使用非交互式的现有 SSH 认证方式，并通过暂存目录替换仅将 `custom_components/panasonic_papagz_ble/` 部署到已配置的 `custom_components` 目录。
 
 有关本地与远程 SSH 工作流、重载与重启规则，以及受保护的实时探针工作流，请参阅[本地开发与部署](docs/local-development.md)。
 
 ## 升级
 
 - **源码检出：** 更新或切换到目标提交（commit），重新运行部署脚本，并按照下方的重启指引操作。
-- **HACS 检出 / 自定义仓库安装：** 通过 HACS 更新，并在 HACS 提示文件已替换后重启 Home Assistant。切勿将其与直接 rsync 部署混用。
+- **HACS 检出 / 自定义仓库安装：** 通过 HACS 更新，并在 HACS 提示文件已替换后重启 Home Assistant。切勿将其与直接 `scp` 部署混用。
 - **带标签（tag）发布：** 如已发布，请通过 HACS 安装/升级，或仅从所选归档包中复制 `custom_components/panasonic_papagz_ble/` 目录。
 
 ## 开发变更后的重载或重启

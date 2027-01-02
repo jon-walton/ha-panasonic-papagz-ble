@@ -24,18 +24,22 @@ done
 source "${REPOSITORY}/scripts/_ha_env.sh"
 load_ha_env "$REPOSITORY"
 
-for command in ssh rsync; do
+for command in ssh scp; do
     command -v "$command" >/dev/null 2>&1 || fail "$command is required"
 done
 
 CUSTOM_COMPONENTS_DIR="${HA_CONFIG_DIR}/custom_components"
 DESTINATION_DIR="${CUSTOM_COMPONENTS_DIR}/panasonic_papagz_ble"
+STAGING_DIR="${CUSTOM_COMPONENTS_DIR}/.panasonic_papagz_ble.staging"
 
 printf 'Deploying %s to %s:%s\n' "$SOURCE_DIR/" "$REMOTE" "$DESTINATION_DIR/"
-ssh "${SSH_OPTIONS[@]}" "$REMOTE" "mkdir -p -- ${CUSTOM_COMPONENTS_DIR}"
-rsync -az --delete -e "ssh ${SSH_OPTIONS[*]}" -- \
-    "$SOURCE_DIR/" \
-    "$REMOTE:$DESTINATION_DIR/"
+ssh "${SSH_OPTIONS[@]}" "$REMOTE" \
+    "mkdir -p -- '${CUSTOM_COMPONENTS_DIR}' && rm -rf -- '${STAGING_DIR}' && mkdir -p -- '${STAGING_DIR}'"
+scp -r -p "${SSH_OPTIONS[@]}" -- \
+    "$SOURCE_DIR/." \
+    "$REMOTE:$STAGING_DIR/"
+ssh "${SSH_OPTIONS[@]}" "$REMOTE" \
+    "rm -rf -- '${DESTINATION_DIR}' && mv -- '${STAGING_DIR}' '${DESTINATION_DIR}'"
 
 if [[ "$RESTART_HA" -eq 1 ]]; then
     printf 'Restarting Home Assistant Core on %s...\n' "$REMOTE"

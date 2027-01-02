@@ -42,6 +42,7 @@ def _capabilities_snapshot(snapshot: AirConditionerSnapshot) -> dict[str, Any]:
         "supports_powerful": capabilities.supports_powerful,
         "supports_sleep": capabilities.supports_sleep,
         "supports_self_clean": capabilities.supports_self_clean,
+        "supports_internal_drying": capabilities.supports_internal_drying,
         "supports_illumination": capabilities.supports_illumination,
         "supports_sterilization": capabilities.supports_sterilization,
         "supports_aux_heat": capabilities.supports_aux_heat,

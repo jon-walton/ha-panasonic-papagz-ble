@@ -484,6 +484,7 @@ class Capabilities:
     supports_strong_heat: bool
     supports_sleep: bool
     supports_self_clean: bool
+    supports_internal_drying: bool
     supports_illumination: bool
     supports_sterilization: bool
     supports_aux_heat: bool
@@ -507,9 +508,26 @@ class Capabilities:
         )
 
     @property
+    def supports_dry_or_clean(self) -> bool:
+        """Return whether 0x1201 Internal Self-Clean or Internal Drying is supported."""
+
+        return self.supports_self_clean or self.supports_internal_drying
+
+    @property
     def vertical_vane_modes(self) -> tuple[VanePosition, ...]:
         """Return vertical vane choices supported by the capability set."""
 
+        if (self.values[0] >> 5) == 1:
+            modes: tuple[VanePosition, ...] = (VanePosition.AUTO,)
+            if self.has_vertical_vane_positions:
+                modes += (
+                    VanePosition.POS_1,
+                    VanePosition.POS_2,
+                    VanePosition.POS_3,
+                    VanePosition.POS_4,
+                    VanePosition.POS_5,
+                )
+            return modes
         modes = (VanePosition.AUTO, VanePosition.SWING)
         if self.has_vertical_vane_positions:
             modes += (
@@ -528,6 +546,17 @@ class Capabilities:
         horizontal_bits = _binary_octet(self.values[1])[2:4]
         if horizontal_bits == "00":
             return ()
+        if (self.values[0] >> 5) == 1:
+            modes: tuple[VanePosition, ...] = (VanePosition.AUTO,)
+            if self.has_horizontal_vane_positions:
+                modes += (
+                    VanePosition.CENTER,
+                    VanePosition.FAR_LEFT,
+                    VanePosition.MID_LEFT,
+                    VanePosition.MID_RIGHT,
+                    VanePosition.FAR_RIGHT,
+                )
+            return modes
         modes = (VanePosition.AUTO, VanePosition.SWING)
         if self.has_horizontal_vane_positions:
             modes += (
@@ -838,7 +867,7 @@ def decode_capabilities(payload: str | bytes | bytearray | memoryview) -> Capabi
         values=typed_values,
         temperature_step=1.0 if b0[5] == "0" else 0.5,
         long_fan_scale=b0[6] == "0",
-        has_vertical_vane_positions=b1[0:2] not in {"00", "10"},
+        has_vertical_vane_positions=b1[0:2] != "10",
         has_horizontal_vane_positions=b1[2:4] not in {"00", "10"},
         supports_fresh_air=b1[4:6] != "00",
         supports_nanoe=b1[6] == "1",
@@ -847,6 +876,7 @@ def decode_capabilities(payload: str | bytes | bytearray | memoryview) -> Capabi
         supports_strong_heat=b2[1] == "1",
         supports_sleep=b2[2] == "1" or b2[3] == "1",
         supports_self_clean=b2[5] == "1",
+        supports_internal_drying=b2[4] == "1",
         supports_illumination=b3[2] == "1",
         supports_sterilization=b3[4] == "1",
         supports_aux_heat=b3[5] == "1",
@@ -1947,8 +1977,8 @@ def plan_command(
         raise ProtocolError("panel illumination is not supported")
     if intent.aux_heat is not None and not capabilities.supports_aux_heat:
         raise ProtocolError("Auxiliary Heat is not supported")
-    if intent.self_clean is not None and not capabilities.supports_self_clean:
-        raise ProtocolError("Internal Self-Clean is not supported")
+    if intent.self_clean is not None and not capabilities.supports_dry_or_clean:
+        raise ProtocolError("Internal Self-Clean or Internal Drying is not supported")
     if (
         intent.timer_on_enabled is not None
         or intent.timer_on_minutes is not None

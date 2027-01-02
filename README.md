@@ -39,14 +39,14 @@ Verify that the selected `HA_HOST` and `HA_USER` already work with the workstati
 ./scripts/deploy-to-home-assistant.sh
 ```
 
-The script fails before SSH or rsync if `.env` is missing, a value is empty or unsafe, `ssh`/`rsync` is unavailable, or inherited environment variables might supply a fallback host. It uses noninteractive existing SSH authentication and synchronizes only `custom_components/panasonic_papagz_ble/` to the configured `custom_components` directory. `--delete` applies only inside that one integration destination.
+The script fails before SSH or scp if `.env` is missing, a value is empty or unsafe, `ssh`/`scp` is unavailable, or inherited environment variables might supply a fallback host. It uses noninteractive existing SSH authentication and replaces only `custom_components/panasonic_papagz_ble/` in the configured `custom_components` directory via a staging swap.
 
 See [Local development and deployment](docs/local-development.md) for local/remote SSH workflows, reload and restart rules, and the guarded live-probe workflow.
 
 ## Upgrades
 
 - **Source checkout:** update or switch to the intended commit, rerun the deployment script, and follow the restart guidance below.
-- **HACS checkout/custom repository install:** update through HACS and restart when HACS reports the files are replaced. Do not mix it with direct rsync deployment.
+- **HACS checkout/custom repository install:** update through HACS and restart when HACS reports the files are replaced. Do not mix it with direct `scp` deployment.
 - **Tagged releases:** if published, install or upgrade through HACS or copy only `custom_components/panasonic_papagz_ble/` from the selected archive.
 
 ## Reload or restart after development changes

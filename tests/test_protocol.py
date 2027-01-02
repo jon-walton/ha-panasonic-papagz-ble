@@ -1316,5 +1316,127 @@ class CommandPlanningTests(unittest.TestCase):
         self.assertIs(not_overridden.self_clean, False)
 
 
+class CsEj27Fs10nTests(unittest.TestCase):
+    def test_decodes_cs_ej27fs10n_capabilities_and_vane_choices(self) -> None:
+        capabilities = decode_capabilities("32,18,8,6,0,0")
+
+        self.assertEqual(capabilities.values, (32, 18, 8, 6, 0, 0))
+        self.assertEqual(capabilities.temperature_step, 1.0)
+        self.assertTrue(capabilities.long_fan_scale)
+        self.assertTrue(capabilities.has_vertical_vane_positions)
+        self.assertTrue(capabilities.has_horizontal_vane_positions)
+        self.assertTrue(capabilities.supports_nanoe)
+        self.assertFalse(capabilities.supports_moist_cool)
+        self.assertFalse(capabilities.supports_powerful)
+        self.assertFalse(capabilities.supports_sleep)
+        self.assertFalse(capabilities.supports_self_clean)
+        self.assertTrue(capabilities.supports_internal_drying)
+        self.assertTrue(capabilities.supports_dry_or_clean)
+        self.assertFalse(capabilities.supports_illumination)
+        self.assertFalse(capabilities.supports_sterilization)
+        self.assertTrue(capabilities.supports_aux_heat)
+        self.assertTrue(capabilities.supports_relative_timer)
+        self.assertFalse(capabilities.supports_fresh_air)
+        self.assertEqual(
+            capabilities.vertical_vane_modes,
+            (
+                VanePosition.AUTO,
+                VanePosition.POS_1,
+                VanePosition.POS_2,
+                VanePosition.POS_3,
+                VanePosition.POS_4,
+                VanePosition.POS_5,
+            ),
+        )
+        self.assertEqual(
+            capabilities.horizontal_vane_modes,
+            (
+                VanePosition.AUTO,
+                VanePosition.CENTER,
+                VanePosition.FAR_LEFT,
+                VanePosition.MID_LEFT,
+                VanePosition.MID_RIGHT,
+                VanePosition.FAR_RIGHT,
+            ),
+        )
+
+    def test_cs_ej27fs10n_rejects_unsupported_vanes_and_allows_internal_drying(
+        self,
+    ) -> None:
+        caps = decode_capabilities("32,18,8,6,0,0")
+        state = decode_confirmed_state(
+            bytes.fromhex(
+                "a177158000013084000a2a00000b01000000000088000142a0000136b0000143"
+                "b300011e0d0101401201030000006b0101006c0101016d0101006e010100"
+                "6f0101007f011443532d3233012012080600000007000000000000c0010100"
+                "c1010100c4010100c80103000168c90103000168f201022000f4010146"
+            )
+        )
+
+        self.assertEqual(state.mode, HvacMode.HEAT)
+        self.assertEqual(state.target_temperature, 30.0)
+        self.assertEqual(state.fan, FanMode.HIGH)
+        self.assertEqual(state.vertical_vane, VanePosition.AUTO)
+        self.assertEqual(state.horizontal_vane, VanePosition.AUTO)
+        self.assertFalse(state.self_clean)
+        self.assertEqual(state.unknown_properties, {})
+
+        for unsupported_vv in (VanePosition.SWING, VanePosition.STOP):
+            with self.subTest(vertical_vane=unsupported_vv):
+                with self.assertRaises(ProtocolError):
+                    plan_command(
+                        CommandIntent(vertical_vane=unsupported_vv),
+                        confirmed_state=state,
+                        capabilities=caps,
+                    )
+
+        for unsupported_hv in (
+            VanePosition.SWING,
+            VanePosition.WIDE,
+            VanePosition.STOP,
+        ):
+            with self.subTest(horizontal_vane=unsupported_hv):
+                with self.assertRaises(ProtocolError):
+                    plan_command(
+                        CommandIntent(horizontal_vane=unsupported_hv),
+                        confirmed_state=state,
+                        capabilities=caps,
+                    )
+
+        vv_pos3 = plan_command(
+            CommandIntent(vertical_vane=VanePosition.POS_3),
+            confirmed_state=state,
+            capabilities=caps,
+            beep=True,
+        )
+        self.assertEqual(vv_pos3.frame.hex(), "a00802f4010143d0000141")
+
+        hv_mid_left = plan_command(
+            CommandIntent(horizontal_vane=VanePosition.MID_LEFT),
+            confirmed_state=state,
+            capabilities=caps,
+            beep=False,
+        )
+        self.assertEqual(hv_mid_left.frame.hex(), "a004010d01016c")
+
+        dry_on_beep = plan_command(
+            CommandIntent(self_clean=True),
+            confirmed_state=state,
+            capabilities=caps,
+            beep=True,
+        )
+        self.assertEqual(dry_on_beep.frame.hex(), "a00a02120103000001d0000141")
+        self.assertEqual(dry_on_beep.expected.power, False)
+        self.assertEqual(dry_on_beep.expected.self_clean, True)
+
+        dry_off_silent = plan_command(
+            CommandIntent(self_clean=False),
+            confirmed_state=replace(state, power=False, self_clean=True),
+            capabilities=caps,
+            beep=False,
+        )
+        self.assertEqual(dry_off_silent.frame.hex(), "a00601120103000000")
+
+
 if __name__ == "__main__":
     unittest.main()

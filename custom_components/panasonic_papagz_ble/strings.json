@@ -67,6 +67,9 @@
       "self_clean": {
         "name": "Internal Self-Clean"
       },
+      "internal_drying": {
+        "name": "Internal Drying"
+      },
       "timer_on": {
         "name": "Power-on timer"
       },

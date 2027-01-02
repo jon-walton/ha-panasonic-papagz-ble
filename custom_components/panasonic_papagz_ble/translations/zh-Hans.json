@@ -67,6 +67,9 @@
       "self_clean": {
         "name": "内部洁净"
       },
+      "internal_drying": {
+        "name": "内部干燥"
+      },
       "timer_on": {
         "name": "定时开机"
       },

@@ -34,7 +34,7 @@ Deploy from any working directory inside or outside the checkout:
 /path/to/checkout/scripts/deploy-to-home-assistant.sh
 ```
 
-The first SSH command creates only the configured custom-components parent. Rsync then synchronizes only the PAPAGZ integration with `--delete`; no repository-level or Home Assistant configuration files are transferred.
+The first SSH command creates the configured custom-components parent and an empty staging directory. `scp` then uploads only the PAPAGZ integration into staging, and SSH atomically swaps the staging directory into the final destination; no repository-level or Home Assistant configuration files are transferred.
 
 ## Local and remote deployment workflows
 

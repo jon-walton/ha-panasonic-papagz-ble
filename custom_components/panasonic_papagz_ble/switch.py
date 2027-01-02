@@ -30,6 +30,8 @@ async def async_setup_entry(hass: Any, entry: Any, async_add_entities: Any) -> N
             entities.append(PAPAGZAuxHeatSwitch(coordinator))
         if capabilities.supports_self_clean:
             entities.append(PAPAGZSelfCleanSwitch(coordinator))
+        elif capabilities.supports_internal_drying:
+            entities.append(PAPAGZInternalDryingSwitch(coordinator))
         if capabilities.supports_relative_timer:
             entities.append(PAPAGZTimerOnSwitch(coordinator))
             entities.append(PAPAGZTimerOffSwitch(coordinator))
@@ -146,8 +148,10 @@ class PAPAGZSelfCleanSwitch(PAPAGZCoordinatorEntity, SwitchEntity):
 
     _attr_translation_key = "self_clean"
 
-    def __init__(self, coordinator: PAPAGZCoordinator) -> None:
-        super().__init__(coordinator, "self_clean")
+    def __init__(
+        self, coordinator: PAPAGZCoordinator, key: str = "self_clean"
+    ) -> None:
+        super().__init__(coordinator, key)
 
     @property
     def is_on(self) -> bool | None:
@@ -171,6 +175,15 @@ class PAPAGZSelfCleanSwitch(PAPAGZCoordinatorEntity, SwitchEntity):
         """Cancel Internal Self-Clean and wait for matching A1 state."""
 
         await self._async_write_command(CommandIntent(self_clean=False))
+
+
+class PAPAGZInternalDryingSwitch(PAPAGZSelfCleanSwitch):
+    """Expose Internal Drying (0x1201, X2[4]=1) as a capability-gated switch."""
+
+    _attr_translation_key = "internal_drying"
+
+    def __init__(self, coordinator: PAPAGZCoordinator) -> None:
+        super().__init__(coordinator, "internal_drying")
 
 
 class PAPAGZTimerOnSwitch(PAPAGZCoordinatorEntity, SwitchEntity):

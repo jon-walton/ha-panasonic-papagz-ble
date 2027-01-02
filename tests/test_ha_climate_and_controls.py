@@ -3520,6 +3520,7 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
                 ("illumination", "Panel illumination"),
                 ("aux_heat", "Auxiliary Heat"),
                 ("self_clean", "Internal Self-Clean"),
+                ("internal_drying", "Internal Drying"),
                 ("timer_on", "Power-on timer"),
                 ("timer_off", "Power-off timer"),
             ):
@@ -4587,6 +4588,136 @@ class CoordinatorAndClimateTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIs(coordinator.data.state.power, True)
         self.assertIs(PAPAGZAuxHeatSwitch(coordinator).is_on, False)
+
+    async def test_cs_ej27fs10n_capabilities_switches_vanes_and_internal_drying(
+        self,
+    ) -> None:
+        from custom_components.panasonic_papagz_ble.switch import (
+            PAPAGZInternalDryingSwitch,
+            PAPAGZSelfCleanSwitch,
+            async_setup_entry as async_setup_switches,
+        )
+
+        ej_b1 = (
+            b"\xb1\x2d\x01"
+            b'{"DevID" : "AAAAAAAAAAAA_0900_CS-EJ27FS10N" }'
+        )
+        ej_a1 = bytes.fromhex(
+            "a177158000013084000a2a00000b01000000000088000142a0000136b0000143"
+            "b300011e0d0101401201030000006b0101006c0101016d0101006e010100"
+            "6f0101007f011443532d3233012012080600000007000000000000c0010100"
+            "c1010100c4010100c80103000168c90103000168f201022000f4010146"
+        )
+        drying_on = ej_a1.replace(
+            bytes.fromhex("80000130"), bytes.fromhex("80000131")
+        ).replace(
+            bytes.fromhex("120103000000"), bytes.fromhex("120103000001")
+        )
+        drying_off = drying_on.replace(
+            bytes.fromhex("120103000001"), bytes.fromhex("120103000000")
+        )
+        resumed_dry = ej_a1.replace(
+            bytes.fromhex("b0000143"), bytes.fromhex("b0000144")
+        ).replace(
+            bytes.fromhex("b300011e"), bytes.fromhex("b3000113")
+        ).replace(
+            bytes.fromhex("a0000136"), bytes.fromhex("a0000137")
+        )
+
+        class EjControlGatt(ControlGatt):
+            async def read_gatt_char(self, _uuid: str) -> bytes:
+                self.callback(None, bytearray(ej_b1))
+                self.callback(None, bytearray(self.initial_state))
+                return b"32,18,8,6,0,0"
+
+        transport = EjControlGatt(
+            initial_state=ej_a1,
+            confirmations=(drying_on, drying_off, drying_on, resumed_dry),
+            realistic_16_prop=False,
+        )
+        coordinator = PAPAGZCoordinator(
+            None,
+            "address-ej",
+            command_coalesce_delay=0.0,
+            beep_on_command=True,
+            client=PapagzClient(
+                address="address-ej",
+                ble_device=object(),
+                connector=lambda *_args, **_kwargs: _resolved(transport),
+                indication_timeout=0.01,
+            ),
+        )
+        await coordinator.async_refresh()
+
+        climate = PAPAGZClimate(coordinator)
+        self.assertEqual(
+            climate.swing_modes,
+            ["auto", "pos_1", "pos_2", "pos_3", "pos_4", "pos_5"],
+        )
+        self.assertEqual(
+            climate.swing_horizontal_modes,
+            ["auto", "center", "far_left", "mid_left", "mid_right", "far_right"],
+        )
+        self.assertEqual(climate.preset_modes, ["none"])
+        for bad_swing in ("swing", "stop"):
+            with self.assertRaises(ServiceValidationError):
+                await climate.async_set_swing_mode(bad_swing)
+        for bad_horiz in ("swing", "wide", "stop"):
+            with self.assertRaises(ServiceValidationError):
+                await climate.async_set_swing_horizontal_mode(bad_horiz)
+        self.assertEqual(transport.writes, [])
+
+        hass = SimpleNamespace(
+            data={"panasonic_papagz_ble": {"entry-ej": coordinator}}
+        )
+        entry = SimpleNamespace(entry_id="entry-ej")
+        added_switches: list[Any] = []
+        await async_setup_switches(hass, entry, added_switches.extend)
+        self.assertEqual(
+            [type(entity) for entity in added_switches],
+            [
+                PAPAGZNanoeSwitch,
+                PAPAGZAuxHeatSwitch,
+                PAPAGZInternalDryingSwitch,
+                PAPAGZTimerOnSwitch,
+                PAPAGZTimerOffSwitch,
+            ],
+        )
+        self.assertNotIn(PAPAGZSelfCleanSwitch, [type(e) for e in added_switches])
+
+        drying_switch = next(
+            e for e in added_switches if isinstance(e, PAPAGZInternalDryingSwitch)
+        )
+        self.assertFalse(drying_switch.is_on)
+
+        await drying_switch.async_turn_on()
+        self.assertEqual(
+            transport.writes[0][1],
+            bytes.fromhex("a00a02120103000001d0000141"),
+        )
+        self.assertTrue(drying_switch.is_on)
+        self.assertFalse(coordinator.data.state.power)
+
+        await drying_switch.async_turn_off()
+        self.assertEqual(
+            transport.writes[1][1],
+            bytes.fromhex("a00a02120103000000d0000141"),
+        )
+        self.assertFalse(drying_switch.is_on)
+
+        await drying_switch.async_turn_on()
+        await asyncio.gather(
+            climate.async_set_temperature(temperature=19, hvac_mode=HVACMode.DRY),
+            climate.async_set_fan_mode("turbo"),
+        )
+        self.assertEqual(
+            transport.writes[3][1],
+            bytes.fromhex("a01806b3000113a000013780000130b0000144c4010100d0000141"),
+        )
+        self.assertFalse(drying_switch.is_on)
+        self.assertEqual(climate.hvac_mode, HVACMode.DRY)
+        self.assertEqual(climate.native_target_temperature, 19.0)
+        self.assertEqual(climate.fan_mode, "turbo")
 
 
 if __name__ == "__main__":

@@ -18,7 +18,7 @@ class DeploymentScriptTests(unittest.TestCase):
         self.bin = self.root / "bin"
         self.bin.mkdir()
         self.log = self.root / "commands.log"
-        for command in ("ssh", "rsync"):
+        for command in ("ssh", "scp"):
             path = self.bin / command
             path.write_text(
                 textwrap.dedent(
@@ -58,7 +58,7 @@ class DeploymentScriptTests(unittest.TestCase):
         )
 
     def assert_no_transport_calls(self) -> None:
-        self.assertFalse(self.log.exists(), "SSH or rsync ran despite an unsafe config")
+        self.assertFalse(self.log.exists(), "SSH or scp ran despite an unsafe config")
 
     def test_missing_local_environment_fails_without_fallback_host(self) -> None:
         result = self.run_script(None)
@@ -77,7 +77,7 @@ class DeploymentScriptTests(unittest.TestCase):
         self.assertIn("HA_HOST is required", result.stderr)
         self.assert_no_transport_calls()
 
-    def test_unsafe_host_or_config_path_fails_before_ssh_or_rsync(self) -> None:
+    def test_unsafe_host_or_config_path_fails_before_ssh_or_scp(self) -> None:
         for replacement in ("HA_HOST='ha local'", "HA_CONFIG_DIR=/"):
             with self.subTest(replacement=replacement):
                 content = (
@@ -104,25 +104,30 @@ class DeploymentScriptTests(unittest.TestCase):
 
         self.assertEqual(result.returncode, 0, result.stderr)
         calls = self.log.read_text().splitlines()
-        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(calls), 4)
         self.assertIn("ssh ", calls[0])
         self.assertIn("BatchMode=yes", calls[0])
         self.assertIn("homeassistant@ha-private.local", calls[0])
         self.assertIn("/srv/home-assistant/custom_components", calls[0])
-        self.assertIn("rsync ", calls[1])
-        self.assertIn("--delete", calls[1])
+        self.assertIn("scp ", calls[1])
         self.assertIn(
-            f"{REPOSITORY}/custom_components/panasonic_papagz_ble/",
+            f"{REPOSITORY}/custom_components/panasonic_papagz_ble/.",
             calls[1],
         )
         self.assertIn(
             "homeassistant@ha-private.local:/srv/home-assistant/custom_components/"
-            "panasonic_papagz_ble/",
+            ".panasonic_papagz_ble.staging/",
             calls[1],
         )
         self.assertNotIn(str(REPOSITORY) + "/tests", calls[1])
         self.assertIn("ssh ", calls[2])
-        self.assertIn("ha core restart", calls[2])
+        self.assertIn(
+            "mv -- '/srv/home-assistant/custom_components/.panasonic_papagz_ble.staging' "
+            "'/srv/home-assistant/custom_components/panasonic_papagz_ble'",
+            calls[2],
+        )
+        self.assertIn("ssh ", calls[3])
+        self.assertIn("ha core restart", calls[3])
 
     def test_no_restart_flag_skips_ha_restart(self) -> None:
         result = self.run_script(
@@ -134,7 +139,7 @@ class DeploymentScriptTests(unittest.TestCase):
 
         self.assertEqual(result.returncode, 0, result.stderr)
         calls = self.log.read_text().splitlines()
-        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(calls), 3)
         self.assertFalse(any("ha core restart" in call for call in calls))
 
 

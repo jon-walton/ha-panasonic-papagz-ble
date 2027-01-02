@@ -410,6 +410,7 @@ def _print_result(result: ProbeResult) -> None:
             "supports_powerful": result.capabilities.supports_powerful,
             "supports_sleep": result.capabilities.supports_sleep,
             "supports_self_clean": result.capabilities.supports_self_clean,
+            "supports_internal_drying": result.capabilities.supports_internal_drying,
             "supports_illumination": result.capabilities.supports_illumination,
             "supports_sterilization": result.capabilities.supports_sterilization,
             "supports_aux_heat": result.capabilities.supports_aux_heat,
